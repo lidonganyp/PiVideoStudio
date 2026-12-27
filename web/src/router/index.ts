@@ -36,4 +36,10 @@ const router = createRouter({
   ],
 });
 
+router.beforeEach(to => {
+  for (const id of [to.params.id, to.query.projectId]) {
+    if (id != null && (typeof id !== 'string' || !/^[\w-]+$/.test(id))) return '/';
+  }
+});
+
 export default router;

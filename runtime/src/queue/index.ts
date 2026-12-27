@@ -1,132 +1,277 @@
 import type { DatabaseSync } from 'node:sqlite';
-import {
-  listJobsByStatus,
-  updateJob,
-  getSegment,
-  transitionSegmentStatus,
-} from '../store';
+import { setTimeout as delay } from 'node:timers/promises';
+import { getJob, getSegment, transaction, transitionSegmentStatus, updateJob } from '../store';
+import type { VideoJob } from '../types';
+import { isFirstFrameChainEnabled } from '../first-frame';
 
-interface QueueConfig {
+export interface QueueConfig {
   maxConcurrencyPerProject: number;
-  /** Provider 维度全局并发上限（对齐视频接口并发上限，如 MiniMax-H3 为 4） */
   maxProviderConcurrency: number;
   maxGlobalQPS: number;
   pollIntervalMs: number;
 }
 
-const DEFAULT_CONFIG: QueueConfig = {
-  maxConcurrencyPerProject: 4,
-  maxProviderConcurrency: Number(process.env.PROVIDER_MAX_CONCURRENCY ?? '4'),
+function concurrency(key: string, fallback: number): number {
+  const value = Number(process.env[key]);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+export const DEFAULT_CONFIG: QueueConfig = {
+  maxConcurrencyPerProject: concurrency('GENERATE_CONCURRENCY', 4),
+  maxProviderConcurrency: concurrency('PROVIDER_MAX_CONCURRENCY', 4),
   maxGlobalQPS: 5,
-  pollIntervalMs: 10000,
+  pollIntervalMs: 3000,
 };
 
-let callCountInWindow = 0;
-let windowStartTime = Date.now();
+const calls: number[] = [];
 
 async function rateLimit(config: QueueConfig): Promise<void> {
-  const now = Date.now();
-  const elapsed = now - windowStartTime;
-  if (elapsed >= 1000) {
-    windowStartTime = now;
-    callCountInWindow = 0;
-  }
-  if (callCountInWindow >= config.maxGlobalQPS) {
-    const waitMs = 1000 - elapsed;
-    if (waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
+  // 同时被唤醒的等待者也要重新检查，防止并发突刺。
+  for (;;) {
+    const now = Date.now();
+    while (calls.length && calls[0] <= now - 1000) calls.shift();
+    if (calls.length < Math.max(1, config.maxGlobalQPS)) {
+      calls.push(now);
+      return;
     }
-    windowStartTime = Date.now();
-    callCountInWindow = 0;
+    await delay(calls[0] + 1000 - now);
   }
-  callCountInWindow++;
 }
 
-function getProjectRunningCounts(db: DatabaseSync): Map<string, number> {
-  const runningJobs = listJobsByStatus(db, 'running');
-  const counts = new Map<string, number>();
-  for (const job of runningJobs) {
-    const current = counts.get(job.projectId) ?? 0;
-    counts.set(job.projectId, current + 1);
-  }
-  return counts;
+type Candidate = Pick<VideoJob, 'projectId' | 'segmentId'> & { jobId: string };
+
+const VIDEO_KINDS = "('t2v','i2v')";
+
+// 两个分支各自按 idx_video_jobs_queue 顺序读取，合并后可在凑齐一批时停止。
+// 启用首帧链时，只等待同场景、紧邻、还在生成的上一镜。失败时可回退参考图。
+function candidateSql(chain: boolean): string {
+  const condition = chain ? `AND NOT EXISTS (
+    SELECT 1 FROM video_segments current
+    JOIN video_segments previous ON previous.project_id = current.project_id
+      AND previous.seq_order = current.seq_order - 1
+    WHERE current.id = j.segment_id AND trim(current.scene_summary) <> ''
+      AND current.scene_summary = previous.scene_summary
+      AND previous.status IN ('queued','submitted','polling')
+      AND EXISTS (SELECT 1 FROM video_jobs active WHERE active.segment_id = previous.id
+        AND active.status IN ('queued','running') AND active.kind IN ${VIDEO_KINDS})
+  )` : '';
+  return ['t2v', 'i2v'].map(kind => `
+    SELECT j.id AS jobId, j.project_id AS projectId, j.segment_id AS segmentId,
+           j.priority, j.created_at, j.rowid AS queue_order
+    FROM video_jobs j WHERE j.status = 'queued' AND j.kind = '${kind}' ${condition}
+  `).join(' UNION ALL ') + ' ORDER BY priority DESC, created_at, queue_order';
 }
 
-/**
- * 优先级出队（v1.1）：
- * - 队列内按 priority 降序（2=人工确认 regenerate > 1=失败重试 > 0=批量生成），
- *   同优先级按创建时间升序（FIFO）；
- * - 项目间保持公平轮询（每轮每项目最多取一个），Provider 全局并发闸门不变。
- */
+// 旧项目积累再多，也只在待处理队列的索引上查两段范围。
+function hasOtherQueuedProject(db: DatabaseSync, projectId: string): boolean {
+  return !!db.prepare(`
+    SELECT 1 FROM video_jobs WHERE status = 'queued' AND project_id < ? AND kind IN ${VIDEO_KINDS}
+    UNION ALL
+    SELECT 1 FROM video_jobs WHERE status = 'queued' AND project_id > ? AND kind IN ${VIDEO_KINDS}
+    LIMIT 1`).get(projectId, projectId);
+}
+
+/** 限制全局与单项目并发。每轮每项目最多一个，项目内优先级高者先出，同优先级 FIFO。 */
 export function selectNextBatch(
   db: DatabaseSync,
   config: QueueConfig = DEFAULT_CONFIG,
-): Array<{ jobId: string; projectId: string; segmentId?: string }> {
-  const queuedJobs = listJobsByStatus(db, 'queued');
-  const runningCounts = getProjectRunningCounts(db);
-  const byProject = new Map<string, typeof queuedJobs>();
-  for (const job of queuedJobs) {
-    const arr = byProject.get(job.projectId) ?? [];
-    arr.push(job);
-    byProject.set(job.projectId, arr);
-  }
-  // 队列内优先级排序：priority 降序，同优先级 FIFO
-  for (const queue of byProject.values()) {
-    queue.sort(
-      (a, b) =>
-        (b.priority ?? 0) - (a.priority ?? 0) || a.createdAt.localeCompare(b.createdAt),
-    );
-  }
-  const selected: Array<{ jobId: string; projectId: string; segmentId?: string }> = [];
-  const projectOrder = Array.from(byProject.keys()).sort();
-  // Provider 全局并发闸门：全部项目的 running + 本轮已选任务不得超过接口并发上限
-  const totalRunning = Array.from(runningCounts.values()).reduce((sum, n) => sum + n, 0);
-  let providerUsed = totalRunning;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const projectId of projectOrder) {
-      const queue = byProject.get(projectId)!;
-      if (queue.length === 0) continue;
-      if (providerUsed >= config.maxProviderConcurrency) break;
-      const running = runningCounts.get(projectId) ?? 0;
-      const selectedForProject = selected.filter((s) => s.projectId === projectId).length;
-      if (running + selectedForProject < config.maxConcurrencyPerProject) {
-        const job = queue.shift()!;
-        selected.push({ jobId: job.id, projectId: job.projectId, segmentId: job.segmentId });
-        providerUsed++;
-        changed = true;
-      }
+): Candidate[] {
+  const running = db.prepare(`
+    SELECT project_id AS id, COUNT(*) AS count FROM video_jobs
+    WHERE status = 'running' AND kind IN ${VIDEO_KINDS} GROUP BY project_id
+  `).all() as Array<{ id: string; count: number }>;
+  const available = config.maxProviderConcurrency - running.reduce((sum, row) => sum + row.count, 0);
+  if (available <= 0) return [];
+
+  const used = new Map(running.map(row => [row.id, row.count]));
+  const queues = new Map<string, Candidate[]>();
+  const rows = db.prepare(candidateSql(isFirstFrameChainEnabled())).iterate();
+  let multipleProjects = false;
+  for (const row of rows) {
+    const { projectId, segmentId, jobId } = row as Candidate;
+    const queue = queues.get(projectId) ?? [];
+    const room = Math.min(available, config.maxConcurrencyPerProject - (used.get(projectId) ?? 0));
+    if (queue.length >= room) {
+      if (!multipleProjects && !hasOtherQueuedProject(db, projectId)) break;
+      multipleProjects = true;
+      continue;
     }
+    queue.push({ projectId, segmentId, jobId });
+    queues.set(projectId, queue);
+    if (queues.size >= available) break;
+  }
+  const selected: Candidate[] = [];
+  for (let round = 0; round < config.maxConcurrencyPerProject; round++) {
+    const before = selected.length;
+    for (const queue of queues.values()) {
+      if (queue[round]) selected.push(queue[round]);
+      if (selected.length === available) return selected;
+    }
+    if (selected.length === before) break;
   }
   return selected;
 }
 
+export interface ClaimedJob {
+  job: VideoJob;
+  leaseUntil: number;
+}
+
+export const LEASE_MS = 90_000;
+
+function claim(db: DatabaseSync, id: string, now: number): ClaimedJob {
+  const leaseUntil = now + LEASE_MS;
+  db.prepare(`UPDATE video_jobs SET status = 'running', lease_until = ? WHERE id = ?`)
+    .run(leaseUntil, id);
+  return { job: getJob(db, id)!, leaseUntil };
+}
+
+/** 轮询与首次提交共用并发池。已持有供应商任务号的记录只查询，绝不再次付费提交。 */
+export function claimVideoJobs(
+  db: DatabaseSync,
+  capacity: number,
+  config: QueueConfig = DEFAULT_CONFIG,
+): ClaimedJob[] {
+  if (capacity <= 0) return [];
+  return transaction(db, () => claimVideos(db, capacity, config));
+}
+
+function claimVideos(db: DatabaseSync, capacity: number, config: QueueConfig): ClaimedJob[] {
+  const now = Date.now();
+  const due = db.prepare(`
+    SELECT id FROM video_jobs WHERE kind IN ${VIDEO_KINDS} AND status = 'running'
+      AND provider_job_id IS NOT NULL AND lease_until <= ?
+    ORDER BY lease_until, rowid LIMIT ?
+  `).all(now, capacity) as Array<{ id: string }>;
+  if (due.length < capacity) {
+    for (const item of selectNextBatch(db, config)) {
+      due.push({ id: item.jobId });
+      if (due.length === capacity) break;
+    }
+  }
+  return due.map(({ id }) => claim(db, id, now));
+}
+
+export function claimComposeJob(db: DatabaseSync): ClaimedJob | undefined {
+  return transaction(db, () => claimComposition(db));
+}
+
+function claimComposition(db: DatabaseSync): ClaimedJob | undefined {
+  const row = db.prepare(`SELECT id FROM video_jobs j WHERE kind = 'compose' AND status = 'queued'
+    AND NOT EXISTS (SELECT 1 FROM video_jobs active WHERE active.project_id = j.project_id
+      AND active.kind = 'compose' AND active.status = 'running')
+    ORDER BY priority DESC, created_at, rowid LIMIT 1`).get();
+  return row && claim(db, row.id as string, Date.now());
+}
+
 /**
- * 断点续跑（v1.1）：进程重启后，DB 中遗留的 running 任务已无进程轮询，
- * 统一回退为 queued 等待重新调度（retryCount+1 留痕）；
- * 对应 segment 从 submitted/polling 回退到 queued（经 failed 中转，合法转换链）。
- * 应在服务启动时调用一次。
+ * 未到下一次租约到期时间、没有数据变化、可用槽位也没变化时，只读一次版本号。
+ * data_version 检查其他连接的提交，total_changes 检查本连接的写入。
+ * 这两个值只用于跳过空轮询；实际认领仍在写事务内重新检查队列和并发上限。
+ */
+export function createWorkerPoller(db: DatabaseSync, config: QueueConfig = DEFAULT_CONFIG) {
+  const revision = db.prepare('SELECT data_version, total_changes() AS changes FROM pragma_data_version');
+  const readiness = db.prepare(`
+    SELECT EXISTS(SELECT 1 FROM video_jobs WHERE status='queued' AND kind='compose') AS compose,
+      EXISTS(SELECT 1 FROM video_jobs WHERE status='queued' AND kind IN ${VIDEO_KINDS}) AS video,
+      MIN(CASE WHEN provider_job_id IS NULL THEN lease_until END) AS recover_at,
+      MIN(CASE WHEN provider_job_id IS NOT NULL THEN lease_until END) AS query_at
+    FROM video_jobs WHERE status='running' AND kind IN ('compose','i2v','t2v')
+  `);
+  let last: { version: number; changes: number; slots: number; compose: boolean; next: number } | undefined;
+  return function poll(slots: number, compose: boolean): ClaimedJob[] {
+    const now = Date.now();
+    const { data_version: version, changes } = revision.get() as { data_version: number; changes: number };
+    if (last && last.version === version && last.changes === changes && last.slots === slots
+        && last.compose === compose && now < last.next) return [];
+
+    const state = readiness.get() as {
+      compose: number; video: number; recover_at: number | null; query_at: number | null;
+    };
+    const recoverAt = state.recover_at ?? Infinity;
+    const queryAt = slots > 0 ? state.query_at ?? Infinity : Infinity;
+    const recovered = recoverAt <= now && recoverStaleJobs(db).recovered > 0;
+    const wantCompose = compose && (state.compose || recovered);
+    const wantVideo = slots > 0 && (state.video || queryAt <= now);
+    const tasks: ClaimedJob[] = [];
+    if (wantCompose || wantVideo) {
+      transaction(db, () => {
+        const local = wantCompose && claimComposition(db);
+        if (local) tasks.push(local);
+        if (wantVideo) tasks.push(...claimVideos(db, slots, config));
+      });
+    }
+    // 记住读取之前的版本，避免把检查与认领之间的并发提交误当作已经处理。
+    last = { version, changes, slots, compose, next: Math.min(recoverAt, queryAt) };
+    return tasks;
+  };
+}
+
+/** 长下载、合成期间续租。过期被其他 worker 接手后，原 worker 不再有权发布结果。 */
+export function renewLease(db: DatabaseSync, task: ClaimedJob): boolean {
+  const until = Date.now() + LEASE_MS;
+  const result = db.prepare(`UPDATE video_jobs SET lease_until = ?
+    WHERE id = ? AND status = 'running' AND lease_until = ?`)
+    .run(until, task.job.id, task.leaseUntil);
+  if (result.changes) task.leaseUntil = until;
+  return !!result.changes;
+}
+
+/** 在同一事务内检查租约、发布任务结果和分镜状态，或设定下次轮询时间。 */
+export function releaseJob(
+  db: DatabaseSync,
+  task: ClaimedJob,
+  commit: () => void,
+  delayMs = 0,
+): boolean {
+  return transaction(db, () => {
+    const updated = db.prepare(`UPDATE video_jobs SET lease_until = ?
+      WHERE id = ? AND status = 'running' AND lease_until = ?`)
+      .run(delayMs ? Date.now() + delayMs : 0, task.job.id, task.leaseUntil);
+    if (!updated.changes) return false;
+    commit();
+    if (task.job.kind !== 'compose' && !delayMs) completeVideoBatch(db, task.job.projectId);
+    return true;
+  });
+}
+
+function completeVideoBatch(db: DatabaseSync, projectId: string): void {
+  db.prepare(`UPDATE video_projects SET status = 'reviewing', updated_at = ?
+    WHERE id = ? AND status = 'segment_generating' AND NOT EXISTS (
+      SELECT 1 FROM video_jobs WHERE project_id = ? AND kind IN ${VIDEO_KINDS}
+        AND status IN ('queued','running')
+    )`).run(new Date().toISOString(), projectId, projectId);
+}
+
+export function failVideoJob(db: DatabaseSync, task: ClaimedJob, error: string): boolean {
+  return releaseJob(db, task, () => {
+    const job = task.job;
+    updateJob(db, job.id, { status: 'failed', error });
+    const segment = job.segmentId && getSegment(db, job.segmentId);
+    if (segment && segment.projectId === job.projectId &&
+        ['queued', 'submitted', 'polling'].includes(segment.status)) {
+      transitionSegmentStatus(db, segment.id, 'failed');
+    }
+  });
+}
+
+/**
+ * 有任务号的远端任务由 claimVideoJobs 到期续查。无任务号的中断提交无法确认
+ * 是否已计费，不自动重发。合成仅使用本地文件，可以安全续跑。
  */
 export function recoverStaleJobs(db: DatabaseSync): { recovered: number } {
-  const runningJobs = listJobsByStatus(db, 'running');
+  const stale = db.prepare(`SELECT id, lease_until FROM video_jobs
+    WHERE status = 'running' AND provider_job_id IS NULL AND lease_until <= ?
+      AND kind IN ('t2v','i2v','compose')`).all(Date.now());
   let recovered = 0;
-  for (const job of runningJobs) {
-    updateJob(db, job.id, {
-      status: 'queued',
-      retryCount: job.retryCount + 1,
-    });
-    if (job.segmentId) {
-      const seg = getSegment(db, job.segmentId);
-      if (seg && (seg.status === 'submitted' || seg.status === 'polling')) {
-        transitionSegmentStatus(db, seg.id, 'failed');
-        transitionSegmentStatus(db, seg.id, 'queued');
-      }
-    }
-    recovered++;
-  }
-  if (recovered > 0) {
-    console.log(`[queue] 断点续跑：恢复 ${recovered} 个遗留 running 任务为 queued`);
+  for (const row of stale) {
+    const job = getJob(db, row.id as string);
+    if (!job) continue;
+    const task = { job, leaseUntil: row.lease_until as number };
+    const changed = job.kind === 'compose'
+      ? releaseJob(db, task, () => updateJob(db, job.id, { status: 'queued' }))
+      : failVideoJob(db, task, '提交中断，无法确认供应商是否已受理。请核对后再重试。');
+    if (changed) recovered++;
   }
   return { recovered };
 }
@@ -134,52 +279,9 @@ export function recoverStaleJobs(db: DatabaseSync): { recovered: number } {
 /** 判断是否为可重试错误：限流（429/too many requests）与瞬态网络/服务端错误 */
 export function isRetryableError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /429|rate.?limit|too many requests|50[234]|timeout|etimedout|econnreset|econnrefused/i.test(
+  return /\b(?:408|429|50[0234])\b|rate.?limit|too many requests|timeout|etimedout|econnreset|econnrefused|fetch failed/i.test(
     msg,
   );
-}
-
-export interface BackoffOptions {
-  /** 最大重试次数（不含首次调用），默认 3 */
-  maxRetries?: number;
-  /** 首次退避基数（毫秒），默认 1000 */
-  baseDelayMs?: number;
-  /** 单次退避上限（毫秒），默认 30000 */
-  maxDelayMs?: number;
-  /** 自定义可重试判断，默认 isRetryableError */
-  retryOn?: (err: unknown) => boolean;
-}
-
-/**
- * 限流指数退避（v1.1）：对可重试错误按 baseDelay * 2^attempt 指数退避重试，
- * 退避上限 maxDelayMs。用于 Provider 提交/查询调用的包装。
- */
-export async function callWithBackoff<T>(
-  fn: () => Promise<T>,
-  options: BackoffOptions = {},
-): Promise<T> {
-  const maxRetries = options.maxRetries ?? 3;
-  const baseDelayMs = options.baseDelayMs ?? 1000;
-  const maxDelayMs = options.maxDelayMs ?? 30000;
-  const retryOn = options.retryOn ?? isRetryableError;
-  let attempt = 0;
-  for (;;) {
-    try {
-      return await fn();
-    } catch (err) {
-      if (attempt >= maxRetries || !retryOn(err)) {
-        throw err;
-      }
-      const delay = Math.min(baseDelayMs * 2 ** attempt, maxDelayMs);
-      console.warn(
-        `[queue] 第 ${attempt + 1} 次重试（指数退避 ${delay}ms）：${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      attempt++;
-    }
-  }
 }
 
 export async function rateLimitedCall<T>(
@@ -189,6 +291,3 @@ export async function rateLimitedCall<T>(
   await rateLimit(config);
   return fn();
 }
-
-export { DEFAULT_CONFIG };
-export type { QueueConfig };

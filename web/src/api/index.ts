@@ -1,6 +1,5 @@
-const BASE = '';
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const resp = await fetch(BASE + path, {
+  const resp = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   });
@@ -26,6 +25,8 @@ export interface StoryProfile {
 }
 
 export interface CostEstimate {
+  longSegments?: number;
+  unpriced?: boolean;
   provider: string;
   segmentCount: number;
   totalSeconds: number;
@@ -43,6 +44,7 @@ export interface Project {
     chapterIds: string[];
     rawText?: string;
     storyProfile?: StoryProfile;
+    screenplay?: Screenplay;
   };
   style: string;
   aspectRatio: string;
@@ -50,6 +52,30 @@ export interface Project {
   createdAt: string;
   updatedAt: string;
   finalVideoUrl?: string;
+  subtitleUrl?: string;
+  videoProvider?: string;
+  draftAvailable?: boolean;
+  imageProvider?: string;
+}
+
+export interface ShotPlan {
+  shotNo: number;
+  sourceText?: string;
+  speakers?: string[];
+  timeRange: string;
+  shotType: string;
+  cameraMovement: string;
+  fov?: string;
+  action: string;
+}
+
+export type ProjectSummary = Pick<Project, 'id' | 'title' | 'style' | 'aspectRatio' | 'status' | 'createdAt' | 'updatedAt'>;
+
+export interface SegmentPlan {
+  shots: ShotPlan[];
+  characterNames: string[];
+  sceneSummary: string;
+  event: string;
 }
 
 export interface Segment {
@@ -73,10 +99,16 @@ export interface Segment {
     narration: string;
     subtitle: string;
   };
-  shots?: unknown;
-  promptV2?: string;
+  shots?: ShotPlan[];
+  promptV2?: {
+    modules: Record<string, string>;
+    negative?: string;
+    finalPrompt?: string;
+  };
   shotClass?: string;
+  axisLock?: string;
 }
+export type SegmentSummary = Pick<Segment, 'id' | 'status' | 'currentVersion'>;
 
 export interface Asset {
   id: string;
@@ -86,6 +118,7 @@ export interface Asset {
   description: string;
   referenceImagePath?: string;
   candidateImages: string[];
+  voiceId?: string;
 }
 
 export interface Job {
@@ -120,7 +153,6 @@ export interface ModelRoute {
 export interface ModelRouteTable {
   tier: string;
   routes: Record<string, ModelRoute>;
-  route?: ModelRoute;
 }
 export interface ScreenplayScene {
   sceneNo: number;
@@ -137,8 +169,8 @@ export interface Screenplay {
 }
 
 export const api = {
-  listProjects: () => request<Project[]>('/api/projects'),
-  getProject: (id: string) => request<Project>(`/api/projects/${id}`),
+  listProjects: () => request<ProjectSummary[]>('/api/projects?summary=1'),
+  getProject: (id: string, signal?: AbortSignal) => request<Project>(`/api/projects/${id}`, { signal }),
   createProject: (data: {
     title: string;
     style?: string;
@@ -150,8 +182,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  getSegments: (id: string) =>
-    request<Segment[]>(`/api/projects/${id}/segments`),
+  getSegments: (id: string, signal?: AbortSignal) =>
+    request<Segment[]>(`/api/projects/${id}/segments`, { signal }),
+  getSegmentSummary: (id: string, signal?: AbortSignal) =>
+    request<SegmentSummary[]>(`/api/projects/${id}/segments?summary=1`, { signal }),
+  updatePlan: (id: string, plan: SegmentPlan) =>
+    request<{ ok: boolean; segment: Segment }>(`/api/segments/${id}/plan`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        ...plan,
+        shots: plan.shots.map(({ action, speakers }) => ({
+          action,
+          // 保留未知说话人所在的位置，移出场景的人物回到自动判断。
+          speakers: speakers?.length
+            ? speakers.map(name => plan.characterNames.includes(name) ? name : '')
+            : undefined,
+        })),
+      }),
+    }),
   splitText: (id: string) =>
     request<{ ok: boolean; segments: Segment[] }>(
       `/api/projects/${id}/split`,
@@ -163,11 +211,14 @@ export const api = {
       { method: 'POST' },
     ),
   generateSegments: (id: string) =>
-    request<{ ok: boolean; jobs: Job[] }>(
+    request<{ ok: boolean; jobs: Job[]; errors?: Array<{segmentId: string; error: string}> }>(
       `/api/projects/${id}/generate-segments`,
       { method: 'POST' },
     ),
-  getJobs: (id: string) => request<Job[]>(`/api/projects/${id}/jobs`),
+  getJobs: (id: string, signal?: AbortSignal, latest = false) =>
+    request<Job[]>(`/api/projects/${id}/jobs${latest ? '?latest=1' : ''}`, { signal }),
+  generateTts: (id: string) =>
+    request<{ ok: boolean }>(`/api/projects/${id}/generate-tts`, { method: 'POST' }),
   compose: (id: string) =>
     request<{ ok: boolean; job: Job }>(`/api/projects/${id}/compose`, {
       method: 'POST',
@@ -203,32 +254,23 @@ export const api = {
       `/api/projects/${id}/generate-sample`,
       { method: 'POST' },
     ),
-  approveSegment: (segmentId: string) =>
-    request<{ ok: boolean; segment: Segment }>(
-      `/api/segments/${segmentId}/approve`,
-      { method: 'POST' },
-    ),
+  approveSegment: (segment: Segment) =>
+    request<{ ok: boolean; segment: Segment }>(`/api/segments/${segment.id}/approve`, {
+      method: 'POST', body: JSON.stringify({ expectedVersion: segment.currentVersion }),
+    }),
   exportSegmentsUrl: (id: string) => `/api/projects/${id}/export`,
-  // ---- v1.1 新增 ----
   listSeries: () => request<Series[]>('/api/series'),
   createSeries: (data: { title: string; novelProjectId?: string; episodeCount?: number; storyBible?: string }) =>
     request<{ ok: boolean; series: Series }>('/api/series', { method: 'POST', body: JSON.stringify(data) }),
-  getSeries: (id: string) => request<Series>(`/api/series/${id}`),
   updateSeries: (id: string, data: { title?: string; episodeCount?: number; storyBible?: string }) =>
     request<{ ok: boolean; series: Series }>(`/api/series/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
-  getModelRoutes: (shotClass?: string) =>
-    request<ModelRouteTable>(`/api/model-routes${shotClass ? '?shotClass=' + shotClass : ''}`),
+  getModelRoutes: () => request<ModelRouteTable>('/api/model-routes'),
   adaptScreenplay: (projectId: string) =>
     request<{ ok: boolean; screenplay: Screenplay }>(`/api/projects/${projectId}/adapt-screenplay`, { method: 'POST' }),
-  regenerateSegment: (segmentId: string, options?: { prompt?: unknown; draft?: boolean }) =>
-    request<{ ok: boolean; segment: Segment }>(`/api/segments/${segmentId}/regenerate`, {
+  regenerateSegment: (segment: Segment, options?: { prompt?: Partial<NonNullable<Segment['prompt']>>; draft?: boolean }) =>
+    request<{ ok: boolean; segment: Segment }>(`/api/segments/${segment.id}/regenerate`, {
       method: 'POST',
-      body: JSON.stringify(options ?? {}),
-    }),
-  generateSegmentsDraft: (projectId: string) =>
-    request<{ ok: boolean; jobs: Job[]; errors?: unknown[] }>(`/api/projects/${projectId}/generate-segments`, {
-      method: 'POST',
-      body: JSON.stringify({ draft: true }),
+      body: JSON.stringify({ ...options, expectedVersion: segment.currentVersion }),
     }),
 };
 

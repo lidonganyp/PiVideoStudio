@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue';
 import { useRouter } from 'vue-router';
-import { api, type Series, type Project, type ModelRouteTable } from '../api';
+import { api, type Series, type ProjectSummary, type ModelRouteTable } from '../api';
 
 const router = useRouter();
 const seriesList = ref<Series[]>([]);
-const projects = ref<Project[]>([]);
+const projects = ref<ProjectSummary[]>([]);
 const loading = ref(false);
 const error = ref('');
 const showCreate = ref(false);
@@ -26,8 +26,7 @@ async function loadSeries() {
   loading.value = true;
   error.value = '';
   try {
-    seriesList.value = await api.listSeries();
-    projects.value = await api.listProjects();
+    [seriesList.value, projects.value] = await Promise.all([api.listSeries(), api.listProjects()]);
     if (seriesList.value.length > 0 && !selectedSeriesId.value) {
       selectedSeriesId.value = seriesList.value[0].id;
     }

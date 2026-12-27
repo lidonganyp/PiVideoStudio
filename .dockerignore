@@ -1,0 +1,22 @@
+# 只把工作区清单、应用源码和构建配置交给构建器。
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!api/
+!runtime/
+!worker/
+!web/
+!*/package.json
+!*/tsconfig.json
+!*/src/
+!*/src/**
+!web/index.html
+!web/vite.config.ts
+!web/public/
+!web/public/**
+**/node_modules
+**/.env*
+**/storage
+**/dist
+**/test

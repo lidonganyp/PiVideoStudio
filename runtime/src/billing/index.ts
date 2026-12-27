@@ -17,6 +17,7 @@ export interface BillingRecord {
 
 /** 项目级成本汇总 */
 export interface ProjectCostSummary {
+  unpriced: boolean;
   projectId: string;
   totalCost: number;
   records: BillingRecord[];
@@ -43,17 +44,26 @@ const PROVIDER_RATES: Record<string, Record<string, { unit: BillingUnit; rate: n
     i2v: { unit: 'seconds', rate: 0.5 },
     t2i: { unit: 'calls', rate: 0.15 },
   },
-  minimax: {
-    t2v: { unit: 'seconds', rate: 0.09 },
-    i2v: { unit: 'seconds', rate: 0.09 },
-    t2i: { unit: 'calls', rate: 0.05 },
-  },
 };
+
+// 秘塔按账户和输出档位计费。未配置用户自己的折算单价时不显示虚构金额。
+function ratesFor(provider: string) {
+  if (provider !== 'minimax') return PROVIDER_RATES[provider];
+  const rate = Number(process.env.MINIMAX_ESTIMATE_CNY_PER_SECOND);
+  if (!Number.isFinite(rate) || rate <= 0) return undefined;
+  const video = { unit: 'seconds' as const, rate };
+  const rates: typeof PROVIDER_RATES[string] = { t2v: video, i2v: video };
+  return rates;
+}
+
+function pricedSeconds(provider: string, seconds: number) {
+  return provider === 'minimax' && seconds > 15 ? 2 * seconds : seconds;
+}
 
 /**
  * 根据任务计算计费记录。
  */
-function calculateBilling(job: {
+function calculateBilling(seconds: number | undefined, job: {
   id: string;
   segmentId?: string;
   provider: string;
@@ -63,7 +73,7 @@ function calculateBilling(job: {
 }): BillingRecord | null {
   if (job.status !== 'succeeded') return null;
 
-  const providerRates = PROVIDER_RATES[job.provider];
+  const providerRates = ratesFor(job.provider);
   if (!providerRates) return null;
 
   const rateInfo = providerRates[job.kind];
@@ -71,8 +81,8 @@ function calculateBilling(job: {
 
   let amount = 1;
   if (rateInfo.unit === 'seconds') {
-    // 从 resultPath 推断时长（简化：默认 5 秒）
-    amount = 5;
+    if (!seconds) return null;
+    amount = seconds;
   } else if (rateInfo.unit === 'calls') {
     amount = 1;
   }
@@ -84,7 +94,7 @@ function calculateBilling(job: {
     kind: job.kind,
     unit: rateInfo.unit,
     amount,
-    cost: amount * rateInfo.rate,
+    cost: (rateInfo.unit === 'seconds' ? pricedSeconds(job.provider, amount) : amount) * rateInfo.rate,
   };
 }
 
@@ -95,15 +105,21 @@ export function getProjectCostSummary(
   db: DatabaseSync,
   projectId: string,
 ): ProjectCostSummary {
+  const rows = db.prepare('SELECT id,estimated_seconds FROM video_segments WHERE project_id=?').all(projectId);
+  const durations = new Map(rows.map(row => [String(row.id), Number(row.estimated_seconds)]));
   const jobs = listJobsByProject(db, projectId);
   const records: BillingRecord[] = [];
   const byProvider = new Map<string, number>();
   const byKind = new Map<string, number>();
   let totalCost = 0;
+  let unpriced = false;
 
   for (const job of jobs) {
-    const record = calculateBilling(job);
-    if (!record) continue;
+    const record = calculateBilling(durations.get(job.segmentId ?? ''), job);
+    if (!record) {
+      if (job.status === 'succeeded' && ['t2v', 'i2v'].includes(job.kind)) unpriced = true;
+      continue;
+    }
     records.push(record);
     totalCost += record.cost;
     byProvider.set(
@@ -116,7 +132,7 @@ export function getProjectCostSummary(
     );
   }
 
-  return { projectId, totalCost, records, byProvider, byKind };
+  return { projectId, totalCost, records, byProvider, byKind, unpriced };
 }
 
 /**
@@ -145,6 +161,8 @@ export function createBudgetLedgerEntry(
 
 /** N3 费用预估结果 */
 export interface CostEstimate {
+  longSegments: number;
+  unpriced: boolean;
   provider: string;
   /** 分镜数 */
   segmentCount: number;
@@ -173,7 +191,8 @@ export function estimateProjectCost(
   provider: string,
   segments: Array<{ estimatedSeconds: number }>,
 ): CostEstimate {
-  const rates = PROVIDER_RATES[provider] ?? PROVIDER_RATES.mock;
+  const configured = ratesFor(provider);
+  const rates = configured ?? PROVIDER_RATES.mock;
   const t2vRate = rates.t2v ?? { unit: 'calls' as BillingUnit, rate: 0 };
   const t2iRate = rates.t2i ?? { unit: 'calls' as BillingUnit, rate: 0 };
   const ttsRate = rates.tts ?? { unit: 'calls' as BillingUnit, rate: 0 };
@@ -186,13 +205,15 @@ export function estimateProjectCost(
 
   const videoCost =
     t2vRate.unit === 'seconds'
-      ? totalSeconds * t2vRate.rate
+      ? segments.reduce((sum, s) => sum + pricedSeconds(provider, Number(s.estimatedSeconds) || 5), 0) * t2vRate.rate
       : segmentCount * t2vRate.rate;
   const imageCost = 2 * t2iRate.rate;
   const ttsCost = segmentCount * ttsRate.rate;
 
   return {
     provider,
+    unpriced: !configured?.t2v,
+    longSegments: provider === 'minimax' ? segments.filter(s => s.estimatedSeconds > 15).length : 0,
     segmentCount,
     totalSeconds: Math.round(totalSeconds * 10) / 10,
     videoCost: Math.round(videoCost * 100) / 100,

@@ -1,905 +1,343 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
-import {
-  api,
-  type Project,
-  type Segment,
-  type Job,
-  type Asset,
-  type CostEstimate,
-  type StoryProfile,
-} from '../api';
+import { ref, computed, watch } from 'vue';
+import { useRoute } from 'vue-router';
+import { api, type CostEstimate, type Job } from '../api';
+import { useProduction } from '../useProduction';
+import { errorMessage, fileUrl, PAGE_SIZE, statusText } from '../production';
+import SegmentPlan from '../components/SegmentPlan.vue';
+import SegmentNavigator from '../components/SegmentNavigator.vue';
+import ClipReview from '../components/ClipReview.vue';
+import AssetPanel from '../components/AssetPanel.vue';
 
-const route = useRoute();
-const router = useRouter();
-const projectId = route.params.id as string;
-
-const project = ref<Project | null>(null);
-const segments = ref<Segment[]>([]);
-const jobs = ref<Job[]>([]);
-const assets = ref<Asset[]>([]);
-const estimate = ref<CostEstimate | null>(null);
-/** 正在生成候选图的资产 ID 集合 */
-const imageLoading = ref<Set<string>>(new Set());
-/** 样片确认状态 */
-const sampleSegmentId = ref('');
-const sampleReady = ref(false);
-const loading = ref(false);
-const error = ref('');
-const actionLoading = ref('');
-
-let pollTimer: ReturnType<typeof setInterval> | undefined;
-
-async function loadData() {
-  loading.value = true;
-  try {
-    const [p, segs, j, a] = await Promise.all([
-      api.getProject(projectId),
-      api.getSegments(projectId),
-      api.getJobs(projectId),
-      api.getAssets(projectId),
-    ]);
-    project.value = p;
-    segments.value = segs;
-    jobs.value = j;
-    assets.value = a;
-    // 样片状态恢复
-    if (sampleSegmentId.value) {
-      const sample = segs.find((s) => s.id === sampleSegmentId.value);
-      sampleReady.value = sample?.status === 'succeeded';
-    } else {
-      const firstDone = segs.find((s) => s.status === 'succeeded' || s.status === 'approved');
-      if (firstDone) sampleSegmentId.value = firstDone.id;
-      sampleReady.value = Boolean(firstDone);
+const id = useRoute().params.id as string;
+const editing = ref(false);
+const revising = ref(false);
+const hasEdits = computed(() => editing.value || revising.value);
+const {
+  project, segments, jobs, videoJobs, active, action, busy, error, syncError, run, refresh, replaceSegment,
+} = useProduction(id, { editing: hasEdits });
+const assetBusy = ref(false);
+const showAssets = ref(false);
+const showSource = ref(false);
+const locked = computed(() => busy.value || hasEdits.value || assetBusy.value || !!syncError.value);
+const story = computed(() => project.value?.novelSource.storyProfile);
+const scenes = computed(() => project.value?.novelSource.screenplay?.scenes);
+const total = computed(() => segments.value.length);
+const mismatch = ref(false);
+watch([() => project.value?.novelSource.rawText, segments], ([raw, parts], [previous, oldParts]) => {
+  if (raw === previous && parts.length === oldParts.length &&
+    parts.every((s, i) => s.sourceText === oldParts[i].sourceText)) return;
+  mismatch.value = !!raw && parts.length > 0 &&
+    parts.map(s => s.sourceText).join('').replace(/\s/g, '') !== raw.replace(/\s/g, '');
+});
+const selectedId = ref('');
+const current = computed(() => segments.value.find(s => s.id === selectedId.value) ?? segments.value[0]);
+const stats = computed(() => {
+  const counts = { draft: 0, ready: 0, running: 0, review: 0, failed: 0, retryable: 0, approved: 0, seconds: 0 };
+  for (const seg of segments.value) {
+    counts.seconds += seg.estimatedSeconds;
+    if (seg.status === 'draft') counts.draft++;
+    else if (seg.status === 'prompt_ready') counts.ready++;
+    else if (seg.status === 'succeeded') counts.review++;
+    else if (seg.status === 'approved') counts.approved++;
+    else if (seg.status === 'failed' || seg.status === 'rejected') {
+      counts.failed++;
+      if (seg.status === 'failed' && seg.prompt) counts.retryable++;
     }
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    loading.value = false;
+    else counts.running++;
+  }
+  return counts;
+});
+const started = computed(() => stats.value.ready + stats.value.draft < total.value);
+const step = computed(() => started.value ? 4 : total.value ? 3 : story.value ? 2 : 1);
+const sample = computed(() => total.value === stats.value.ready + stats.value.draft + 1 &&
+  !['prompt_ready', 'draft'].includes(segments.value[0].status));
+const pendingSample = computed(() => sample.value && segments.value[0].status !== 'approved');
+const allApproved = computed(() => total.value > 0 && stats.value.approved === total.value);
+const batchSize = computed(() => stats.value.ready + stats.value.retryable);
+const showHistory = ref(false);
+const historyLimit = ref(PAGE_SIZE);
+const latestJobs = computed(() => jobs.value.slice(-historyLimit.value).reverse());
+const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
+function lastJob(kind: Job['kind']) {
+  for (let i = jobs.value.length - 1; i >= 0; i--) {
+    if (jobs.value[i].kind === kind) return jobs.value[i];
   }
 }
+const latestCompose = computed(() => lastJob('compose'));
+const latestTts = computed(() => lastJob('tts'));
+const hasNarration = computed(() => segments.value.some(s => (s.prompt?.narration ?? s.sourceText).trim()));
+const finalVideo = computed(() => fileUrl(project.value?.finalVideoUrl, latestCompose.value?.id));
+const subtitles = computed(() => fileUrl(project.value?.subtitleUrl, latestCompose.value?.id));
+const estimate = ref<CostEstimate>();
+const estimateError = ref('');
+const estimating = ref(false);
+let estimateRequest = 0;
 
-/** 向导步骤推导：根据项目数据自动定位 */
-type WizardStep = 'analyze' | 'segments' | 'estimate' | 'dashboard';
-const step = computed<WizardStep>(() => {
-  const p = project.value;
-  if (!p) return 'analyze';
-  if (!p.novelSource.storyProfile) return 'analyze';
-  if (segments.value.length === 0) return 'segments';
-  const started =
-    jobs.value.length > 0 ||
-    segments.value.some((s) => s.status !== 'draft');
-  if (!started) return 'estimate';
-  return 'dashboard';
-});
-
-const storyProfile = computed<StoryProfile | undefined>(
-  () => project.value?.novelSource.storyProfile,
-);
-
-const progressStats = computed(() => {
-  const total = segments.value.length;
-  const succeeded = segments.value.filter(
-    (s) => s.status === 'succeeded' || s.status === 'approved',
-  ).length;
-  const running = segments.value.filter((s) =>
-    ['queued', 'submitted', 'polling'].includes(s.status),
-  ).length;
-  const failed = segments.value.filter((s) => s.status === 'failed').length;
-  const percent = total > 0 ? Math.round((succeeded / total) * 100) : 0;
-  return { total, succeeded, running, failed, percent };
-});
-
-async function doAction(name: string, fn: () => Promise<unknown>) {
-  actionLoading.value = name;
-  error.value = '';
+async function loadEstimate() {
+  if (!total.value) return;
+  const request = ++estimateRequest;
+  estimating.value = true;
+  estimate.value = undefined;
+  estimateError.value = '';
   try {
-    await fn();
-    await loadData();
+    const response = await api.estimate(id);
+    if (request === estimateRequest) estimate.value = response.estimate;
   } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
+    if (request === estimateRequest) estimateError.value = errorMessage(err);
   } finally {
-    actionLoading.value = '';
+    if (request === estimateRequest) estimating.value = false;
   }
 }
+watch([total, () => stats.value.seconds], () => {
+  if (total.value && !allApproved.value) void loadEstimate();
+});
 
-const analyzeStory = () =>
-  doAction('analyze', () => api.analyzeStory(projectId));
-const adaptScreenplay = () =>
-  doAction('adapt', () => api.adaptScreenplay(projectId));
-const splitText = () => doAction('split', () => api.splitText(projectId));
-const loadEstimate = () =>
-  doAction('estimate', async () => {
-    const res = await api.estimate(projectId);
-    estimate.value = res.estimate;
+function replan() {
+  if (!window.confirm('重新拆分会替换当前分镜、修改和提示词，确定继续？')) return;
+  return split();
+}
+function split() {
+  return run('split', async () => {
+    segments.value = (await api.splitText(id)).segments;
+    selectedId.value = '';
+  }, false);
+}
+function buildPrompts() {
+  return run('prompts', async () => {
+    segments.value = (await api.buildPrompts(id)).segments;
+  }, false);
+}
+
+function generateSample() {
+  selectedId.value = segments.value[0].id;
+  return run('sample', () => api.generateSample(id));
+}
+function generateBatch() {
+  const warning = stats.value.retryable
+    ? '其中 ' + stats.value.retryable + ' 段为失败重试。上次已提交的任务可能已计费，请先核对供应商记录，避免重复付费。'
+    : started.value ? '' : '尚未验证样片效果。';
+  if (!window.confirm(warning + '确定提交 ' + batchSize.value + ' 段视频？可能产生费用。')) return;
+  return run('batch', async () => {
+    const res = await api.generateSegments(id);
+    if (res.errors?.length) error.value = res.errors.length + ' 段提交失败。' + res.errors[0].error;
   });
-const buildPrompts = () =>
-  doAction('prompts', () => api.buildPrompts(projectId));
-const generateSegments = () =>
-  doAction('generate', () => api.generateSegments(projectId));
-const compose = () => doAction('compose', () => api.compose(projectId));
-
-/** 确认节点 1：提取资产（角色/场景卡） */
-const extractAssets = () =>
-  doAction('assets', () => api.extractAssets(projectId));
-
-/** 确认节点 2/3：为资产生成候选参考图 */
-async function generateImagesFor(assetId: string) {
-  imageLoading.value = new Set([...imageLoading.value, assetId]);
-  error.value = '';
-  try {
-    const res = await api.generateImages(assetId);
-    assets.value = res.assets;
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    const next = new Set(imageLoading.value);
-    next.delete(assetId);
-    imageLoading.value = next;
-  }
 }
-
-/** 确认选定参考图 */
-async function selectImageFor(assetId: string, imagePath: string) {
-  error.value = '';
-  try {
-    await api.selectImage(assetId, imagePath);
-    const a = await api.getAssets(projectId);
-    assets.value = a;
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  }
+function approve() {
+  const segment = current.value;
+  return run('approve', async () => {
+    replaceSegment((await api.approveSegment(segment)).segment);
+    const next = segments.value.find(s => s.status === 'succeeded');
+    if (next) selectedId.value = next.id;
+  }, false);
 }
-
-/** 确认节点 4：生成首个样片 */
-async function generateSample() {
-  actionLoading.value = 'sample';
-  error.value = '';
-  try {
-    // 仅当没有 prompt_ready 分镜时才构建提示词（重复调用会因无 draft 分镜报错）
-    const hasReady = segments.value.some((s) => s.status === 'prompt_ready');
-    if (!hasReady) {
-      await api.buildPrompts(projectId);
-    }
-    const res = await api.generateSample(projectId);
-    sampleSegmentId.value = res.segmentId;
-    sampleReady.value = false;
-    await loadData();
-    startPolling();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    actionLoading.value = '';
-  }
+function generateTts() {
+  if (!window.confirm('确认将各段旁白文本发送到 Edge TTS 配音？配音会用于本地合成。')) return;
+  return run('tts', () => api.generateTts(id));
 }
-
-/** 样片确认后批量生成剩余分镜 */
-async function confirmSampleAndGenerateAll() {
-  actionLoading.value = 'start';
-  error.value = '';
-  try {
-    await api.generateSegments(projectId);
-    await loadData();
-    startPolling();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    actionLoading.value = '';
-  }
-}
-
-/** 资产确认进度 */
-const assetConfirmStats = computed(() => {
-  const list = assets.value;
-  const total = list.length;
-  const confirmed = list.filter((a) => a.referenceImagePath).length;
-  const withCandidates = list.filter(
-    (a) => !a.referenceImagePath && a.candidateImages.length > 0,
-  ).length;
-  return { total, confirmed, withCandidates, allConfirmed: total > 0 && confirmed === total };
-});
-
-/** 样片视频 URL */
-const sampleVideoUrl = computed(() => {
-  if (!sampleSegmentId.value) return '';
-  const job = jobs.value.find(
-    (j) => j.segmentId === sampleSegmentId.value && j.status === 'succeeded' && j.resultPath,
-  );
-  return job ? job.resultPath!.replace(/^.*storage\//, '/files/') : '';
-});
-
-/** 样片待确认：样片已成功且其余分镜尚未批量提交 */
-const samplePendingConfirm = computed(() => {
-  if (!sampleSegmentId.value || !sampleReady.value) return false;
-  const others = segments.value.filter((s) => s.id !== sampleSegmentId.value);
-  return (
-    others.length > 0 &&
-    others.every((s) => s.status === 'draft' || s.status === 'prompt_ready')
-  );
-});
-
-/** 导出片段包（POST 下载 zip） */
-async function exportSegments() {
-  actionLoading.value = 'export';
-  error.value = '';
-  try {
-    const resp = await fetch(api.exportSegmentsUrl(projectId), { method: 'POST' });
+function exportSegments() {
+  return run('export', async () => {
+    const resp = await fetch(api.exportSegmentsUrl(id), { method: 'POST' });
     if (!resp.ok) {
-      const err = await resp.json().catch(() => ({ error: resp.statusText }));
-      throw new Error(err.error || `HTTP ${resp.status}`);
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || '导出片段失败');
     }
-    const blob = await resp.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `segments-${projectId}.zip`;
-    a.click();
-    URL.revokeObjectURL(url);
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    actionLoading.value = '';
-  }
+    const url = URL.createObjectURL(await resp.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'segments-' + id + '.zip';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }, false);
 }
-
-/** 一键开始：提示词 → 视频生成 */
-async function startGeneration() {
-  actionLoading.value = 'start';
-  error.value = '';
-  try {
-    await api.buildPrompts(projectId);
-    await api.generateSegments(projectId);
-    await loadData();
-    startPolling();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    actionLoading.value = '';
-  }
-}
-
-function startPolling() {
-  if (pollTimer) return;
-  pollTimer = setInterval(async () => {
-    await loadData();
-    const { running } = progressStats.value;
-    const pendingJobs = jobs.value.some(
-      (j) => j.status === 'queued' || j.status === 'running',
-    );
-    if (running === 0 && !pendingJobs) stopPolling();
-  }, 5000);
-}
-function stopPolling() {
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = undefined;
-  }
-}
-
-onMounted(async () => {
-  await loadData();
-  if (step.value === 'dashboard') startPolling();
-  if (step.value === 'estimate' && !estimate.value) {
-    // 自动加载预估（只读接口，无副作用）
-    try {
-      const res = await api.estimate(projectId);
-      estimate.value = res.estimate;
-    } catch {
-      /* 忽略：用户可手动点击重试 */
-    }
-  }
-});
-onUnmounted(stopPolling);
 </script>
 
 <template>
-  <div class="page">
-    <div class="header">
-      <button @click="router.push('/')" class="back">← 返回</button>
-      <h1>{{ project?.title ?? '加载中...' }}</h1>
-    </div>
-    <p v-if="error" class="error">{{ error }}</p>
+  <main>
+    <header>
+      <router-link to="/">← 项目</router-link>
+      <h1>{{ project?.title || '加载中…' }}</h1>
+      <button :disabled="busy || hasEdits || assetBusy" @click="error = ''; refresh()">刷新</button>
+    </header>
+    <p v-if="syncError || error" class="error" role="alert">{{ syncError || error }}</p>
+    <template v-if="project">
+      <p v-if="project.videoProvider === 'mock'" class="notice">模拟模式 · 视频为测试占位素材，无法反映小说内容，不能交付。</p>
+      <ol class="steps">
+        <li v-for="(name, i) in ['解析原文', '拆分场景', '校对分镜', '生成与审核']" :key="name"
+          :class="{ current: step === i + 1, done: step > i + 1 }">{{ i + 1 }} {{ name }}</li>
+      </ol>
 
-    <!-- 步骤指示器 -->
-    <div class="steps">
-      <span :class="['step', { active: step === 'analyze', done: step !== 'analyze' }]">1 文本解析</span>
-      <span :class="['step', { active: step === 'segments', done: step === 'estimate' || step === 'dashboard' }]">2 切片确认</span>
-      <span :class="['step', { active: step === 'estimate', done: step === 'dashboard' }]">3 预估确认</span>
-      <span :class="['step', { active: step === 'dashboard' }]">4 生成进度</span>
-    </div>
-
-    <!-- Step 1: 文本解析 -->
-    <section v-if="step === 'analyze'" class="card">
-      <h2>第 1 步：解析小说文本</h2>
-      <p class="hint">系统将分析文本的题材、主线、人物与视觉风格，为全片生成保持一致性。</p>
-      <button @click="analyzeStory" :disabled="actionLoading === 'analyze'" class="btn primary">
-        {{ actionLoading === 'analyze' ? '解析中...' : '开始解析' }}
-      </button>
-    </section>
-
-    <!-- Step 1 完成后的档案展示 + Step 2 入口 -->
-    <section v-if="storyProfile" class="card">
-      <h2>故事档案</h2>
-      <div class="profile-grid">
-        <div><b>题材</b>{{ storyProfile.genre }}</div>
-        <div><b>基调</b>{{ storyProfile.narrativeTone }}</div>
-        <div class="span2"><b>主线</b>{{ storyProfile.mainPlot }}</div>
-        <div class="span2"><b>世界观</b>{{ storyProfile.worldSetting }}</div>
-      </div>
-      <div v-if="storyProfile.characters.length > 0" class="characters">
-        <h3>人物 ({{ storyProfile.characters.length }})</h3>
-        <div v-for="c in storyProfile.characters" :key="c.name" class="char-card">
-          <strong>{{ c.name }}</strong>
-          <span class="role">{{ c.role }}</span>
-          <p class="anchor">{{ c.visualAnchor }}</p>
-          <p v-if="c.relations" class="relations">{{ c.relations }}</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- 剧本改编（v1.1） -->
-    <section v-if="storyProfile && segments.length === 0" class="card">
-      <h2>剧本改编</h2>
-      <p class="hint">将小说文本改编为结构化剧本（场景表），为切片和提示词构建提供基础。</p>
-      <button @click="adaptScreenplay" :disabled="actionLoading === 'adapt'" class="btn primary">
-        {{ actionLoading === 'adapt' ? '改编中...' : '改编剧本' }}
-      </button>
-    </section>
-    <!-- Step 2: 切片确认 -->
-    <section v-if="step === 'segments'" class="card">
-      <h2>第 2 步：生成场景切片</h2>
-      <p class="hint">按场景把小说切分为连续分镜，每个切片包含事件、人物状态与下一场景衔接。</p>
-      <button @click="splitText" :disabled="actionLoading === 'split'" class="btn primary">
-        {{ actionLoading === 'split' ? '切片中...' : '生成场景切片' }}
-      </button>
-    </section>
-
-    <!-- 切片列表（segments 步骤 & estimate 步骤可见） -->
-    <section v-if="segments.length > 0 && step !== 'dashboard'" class="card">
-      <h2>场景切片 ({{ segments.length }})</h2>
-      <div v-for="seg in segments" :key="seg.id" class="slice">
-        <div class="slice-head">
-          <strong>#{{ seg.order }}</strong>
-          <span class="emotion">{{ seg.emotion }}</span>
-          <span class="duration">{{ seg.estimatedSeconds }}s</span>
-        </div>
-        <p class="event">{{ seg.event }}</p>
-        <p class="slice-text">{{ seg.sourceText }}</p>
-        <div class="slice-meta">
-          <span v-if="seg.characterState">👤 {{ seg.characterState }}</span>
-          <span v-if="seg.nextSceneHint">→ {{ seg.nextSceneHint }}</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- Step 3: 预估确认 -->
-    <section v-if="step === 'estimate'" class="card">
-      <h2>第 3 步：时长与费用预估</h2>
-      <div v-if="estimate" class="estimate">
-        <div class="est-row"><span>供应商</span><b>{{ estimate.provider }}</b></div>
-        <div class="est-row"><span>分镜数</span><b>{{ estimate.segmentCount }}</b></div>
-        <div class="est-row"><span>预估总时长</span><b>{{ estimate.totalSeconds }} 秒</b></div>
-        <div class="est-row"><span>视频生成</span><b>¥ {{ estimate.videoCost }}</b></div>
-        <div class="est-row"><span>参考图</span><b>¥ {{ estimate.imageCost }}</b></div>
-        <div class="est-row"><span>配音</span><b>¥ {{ estimate.ttsCost }}</b></div>
-        <div class="est-row total"><span>合计预估</span><b>¥ {{ estimate.totalCost }}</b></div>
-        <p class="hint">费率：{{ estimate.rateDetail.rate }} 元/{{ estimate.rateDetail.unit === 'seconds' ? '秒' : '次' }}</p>
-      </div>
-      <!-- 确认节点 1-3：资产与参考图确认 -->
-      <div class="asset-section">
-        <h3>角色 / 场景资产确认</h3>
-        <p v-if="assets.length === 0" class="hint">
-          先提取角色与场景资产卡，为每个资产生成候选参考图并选定一张，保证全片视觉一致性。
-        </p>
-        <button
-          v-if="assets.length === 0"
-          @click="extractAssets"
-          :disabled="actionLoading === 'assets'"
-          class="btn"
-        >
-          {{ actionLoading === 'assets' ? '提取中...' : '提取角色 / 场景资产' }}
+      <section v-if="step === 1">
+        <h2>解析小说</h2>
+        <p>提取主线、人物关系与视觉特征，供分镜和提示词使用。</p>
+        <button class="primary" :disabled="locked" @click="run('analyze', () => api.analyzeStory(id))">
+          {{ action === 'analyze' ? '解析中…' : '开始解析' }}
         </button>
-        <template v-else>
-          <p class="hint">
-            参考图确认进度：{{ assetConfirmStats.confirmed }}/{{ assetConfirmStats.total }}
-            <span v-if="assetConfirmStats.allConfirmed">· 全部确认 ✓</span>
-          </p>
-          <div v-for="asset in assets" :key="asset.id" class="asset-card">
-            <div class="asset-head">
-              <span :class="['asset-kind', asset.kind]">
-                {{ asset.kind === 'character' ? '角色' : '场景' }}
-              </span>
-              <strong>{{ asset.name }}</strong>
-              <span v-if="asset.referenceImagePath" class="asset-done">已确认 ✓</span>
-            </div>
-            <p class="asset-desc">{{ asset.description }}</p>
-            <div v-if="asset.referenceImagePath" class="candidate-grid">
-              <img
-                :src="asset.referenceImagePath.replace(/^.*storage\//, '/files/')"
-                :alt="asset.name"
-                class="asset-img selected"
-              />
-            </div>
-            <template v-else>
-              <button
-                v-if="asset.candidateImages.length === 0"
-                @click="generateImagesFor(asset.id)"
-                :disabled="imageLoading.has(asset.id)"
-                class="btn small"
-              >
-                {{ imageLoading.has(asset.id) ? '生成中...' : '生成候选参考图' }}
-              </button>
-              <div v-else class="candidate-grid">
-                <img
-                  v-for="(img, i) in asset.candidateImages"
-                  :key="img"
-                  :src="img.replace(/^.*storage\//, '/files/')"
-                  :alt="`${asset.name} 候选 ${i + 1}`"
-                  class="asset-img candidate"
-                  @click="selectImageFor(asset.id, img)"
-                />
-                <button
-                  @click="generateImagesFor(asset.id)"
-                  :disabled="imageLoading.has(asset.id)"
-                  class="btn small"
-                >
-                  {{ imageLoading.has(asset.id) ? '生成中...' : '重新生成' }}
-                </button>
-              </div>
-            </template>
+      </section>
+      <details v-if="project.novelSource.rawText" class="card" @toggle="showSource = ($event.target as HTMLDetailsElement).open">
+        <summary>完整原文 · {{ project.novelSource.rawText.length }} 字符</summary>
+        <p v-if="showSource" class="text">{{ project.novelSource.rawText }}</p>
+      </details>
+      <details v-if="story" class="card" :open="step === 2">
+        <summary>故事档案 · {{ story.genre }} · {{ story.narrativeTone }}</summary>
+        <p>{{ story.mainPlot }}</p>
+        <p>{{ story.worldSetting }}</p>
+        <p v-for="c in story.characters" :key="c.name"><b>{{ c.name }} · {{ c.role }}</b> {{ c.visualAnchor }} {{ c.relations }}</p>
+      </details>
+      <section v-if="step === 2">
+        <h2>拆分场景</h2>
+        <p>按小说顺序规划画面与动作。也可以先改编为分场剧本，核对后再拆分。</p>
+        <details v-if="scenes?.length" class="text" open>
+          <summary>分场剧本 · {{ scenes.length }} 场</summary>
+          <div v-for="scene in scenes" :key="scene.sceneNo">
+            <h3>{{ scene.sceneNo }} · {{ scene.location }} · {{ scene.timeOfDay }}</h3>
+            <p>原文 · {{ scene.sourceText }}</p>
+            <p>剧本 · {{ scene.content }}</p>
           </div>
-        </template>
-      </div>
-      <div class="btn-row">
-        <button v-if="!estimate" @click="loadEstimate" :disabled="actionLoading === 'estimate'" class="btn">
-          {{ actionLoading === 'estimate' ? '计算中...' : '重新计算预估' }}
-        </button>
-        <button
-          @click="generateSample"
-          :disabled="actionLoading === 'sample' || !assetConfirmStats.allConfirmed"
-          class="btn primary"
-        >
-          {{ actionLoading === 'sample' ? '样片生成中...' : '生成首个样片（确认效果）' }}
-        </button>
-        <button
-          @click="startGeneration"
-          :disabled="actionLoading === 'start' || !assetConfirmStats.allConfirmed"
-          class="btn"
-        >
-          {{ actionLoading === 'start' ? '启动中...' : '跳过样片，直接生成全部' }}
-        </button>
-      </div>
-    </section>
-
-    <!-- Step 4: 任务看板 -->
-    <section v-if="step === 'dashboard'" class="card">
-      <h2>生成进度</h2>
-      <!-- 确认节点 4：样片确认 -->
-      <div v-if="samplePendingConfirm" class="sample-confirm">
-        <h3>样片确认</h3>
-        <p class="hint">请确认首个样片效果，满意后再批量生成剩余分镜，避免整片返工。</p>
-        <video v-if="sampleVideoUrl" :src="sampleVideoUrl" controls class="video-player sample"></video>
-        <div class="btn-row">
-          <button
-            @click="confirmSampleAndGenerateAll"
-            :disabled="actionLoading === 'start'"
-            class="btn primary"
-          >
-            {{ actionLoading === 'start' ? '提交中...' : '确认样片，批量生成剩余分镜' }}
+        </details>
+        <div class="actions">
+          <button class="primary" :disabled="locked" @click="split">
+            {{ action === 'split' ? '拆分中…' : '生成场景切片' }}
+          </button>
+          <button v-if="!scenes?.length" :disabled="locked" @click="run('adapt', () => api.adaptScreenplay(id))">
+            {{ action === 'adapt' ? '改编中…' : '先改编剧本' }}
           </button>
         </div>
-      </div>
-      <div class="progress-bar">
-        <div class="progress-fill" :style="{ width: progressStats.percent + '%' }"></div>
-      </div>
-      <p class="progress-text">
-        {{ progressStats.succeeded }}/{{ progressStats.total }} 完成
-        <span v-if="progressStats.running > 0">· {{ progressStats.running }} 生成中</span>
-        <span v-if="progressStats.failed > 0" class="failed-text">· {{ progressStats.failed }} 失败</span>
-      </p>
-      <div class="seg-grid">
-        <div
-          v-for="seg in segments"
-          :key="seg.id"
-          :class="['seg-cell', seg.status]"
-          :title="seg.event"
-        >
-          #{{ seg.order }}
+      </section>
+
+      <section v-if="started">
+        <h2>生成进度</h2>
+        <progress :value="stats.approved + stats.review" :max="total"></progress>
+        <p aria-live="polite">已生成 {{ stats.approved + stats.review }} / {{ total }} 段 · 待审核 {{ stats.review }} · 已通过 {{ stats.approved }}
+          <span v-if="stats.running"> · 排队或生成中 {{ stats.running }}</span>
+          <span v-if="stats.failed" class="failed"> · 失败或退回 {{ stats.failed }}</span>
+        </p>
+        <p v-if="active">任务在后台运行，{{ hasEdits ? '结束编辑后恢复刷新。' : '进度自动刷新。离开页面不会中断任务。' }}</p>
+        <p v-if="pendingSample && total > 1" class="notice">先审核首段样片，确认人物和剧情符合原文后再生成其余片段。</p>
+        <router-link v-if="!editing" :to="{ name: 'review-workbench', query: { projectId: id } }">进入批量审核台 →</router-link>
+      </section>
+      <section v-if="current">
+        <h2>{{ sample ? '样片与分镜' : '逐段核对' }} · {{ total }} 段</h2>
+        <p v-if="mismatch" role="alert">
+          分镜中的原文与小说不一致，可能有漏句、改写或顺序变化。
+          {{ started ? '请用完整原文新建项目，保留已生成的片段。' : '请重新拆分并核对。' }}
+        </p>
+        <SegmentNavigator compact :segments="segments" :selected="current.id"
+          :disabled="hasEdits || busy" @select="selectedId = $event" />
+        <h3>第 {{ current.order }} 段 · {{ current.estimatedSeconds }} 秒 · {{ statusText(current.status) }}</h3>
+        <SegmentPlan :key="current.id" :segment="current" :disabled="locked || active"
+          :editable="['draft','prompt_ready'].includes(current.status)"
+          @editing="editing = $event" @saved="replaceSegment" />
+        <button v-if="!started" :disabled="locked || active" @click="replan">
+          {{ action === 'split' ? '拆分中…' : '按原文重新拆分' }}
+        </button>
+        <ClipReview v-if="started" :key="current.id + '-clip'" :segment="current" :job="videoJobs.get(current.id)" :draft-available="project.draftAvailable"
+          :disabled="busy || editing || !!syncError" @editing="revising = $event"
+          @approve="approve" @retry="options => run('retry', () => api.regenerateSegment(current, options))" />
+      </section>
+
+      <details v-if="step === 3" class="card" @toggle="showAssets = true">
+        <summary>角色和场景参考图（可选）</summary>
+        <AssetPanel v-if="showAssets" :project="project" :disabled="busy || hasEdits" :can-extract="project.status === 'planning'"
+          @busy="assetBusy = $event" @changed="refresh()" />
+      </details>
+      <section v-if="total && !allApproved && !mismatch && (stats.draft || batchSize)">
+        <h2>时长与费用预估</h2>
+        <p v-if="estimate">{{ estimate.provider }} · 全片 {{ total }} 段 · 约 {{ estimate.totalSeconds }} 秒
+          <b v-if="!estimate.unpriced && (estimate.rateDetail.rate > 0 || estimate.provider === 'mock')"> · 约 ¥{{ estimate.totalCost }}</b>
+          <b v-else> · 费率未知，实际费用以供应商账单为准</b>
+        </p>
+        <p v-if="estimate?.longSegments" class="notice">有 {{ estimate.longSegments }} 段超过 15 秒，秘塔 H3 会整段加倍计费，建议按原文重新拆分。</p>
+        <details v-if="estimate && !estimate.unpriced && estimate.rateDetail.rate > 0">
+          <summary>费用明细</summary>
+          <p v-if="estimate.provider === 'minimax'">按配置单价估算视频费用，不含参考素材、重做等费用。实际费用以供应商账单为准。</p>
+          <p v-else>视频 ¥{{ estimate.videoCost }} · 参考图 ¥{{ estimate.imageCost }} · 配音 ¥{{ estimate.ttsCost }}。重复生成另计。</p>
+        </details>
+        <p v-if="estimateError" role="alert">{{ estimateError }} <button @click="loadEstimate">重试预估</button></p>
+        <p v-if="estimating">计算费用中…</p>
+        <p v-if="stats.draft">核对出场人物、动作与原文后生成提示词，可在提交视频前检查对白、旁白和字幕。</p>
+        <div class="actions">
+          <button v-if="stats.draft" :disabled="locked || active" class="primary" @click="buildPrompts">
+            {{ action === 'prompts' ? '编写中…' : '生成提示词并预览（' + stats.draft + ' 段）' }}
+          </button>
+          <template v-else-if="!pendingSample">
+            <button v-if="!started" :disabled="locked || active || !estimate" class="primary" @click="generateSample">
+              {{ action === 'sample' ? '提交中…' : '生成首段样片' }}
+            </button>
+            <button v-if="started || total > 1" :disabled="locked || active || !estimate" :class="{ primary: started }" @click="generateBatch">
+              {{ !started ? '跳过样片，直接生成全部' : stats.ready ? '生成剩余分镜' : '重试失败分镜' }}（{{ batchSize }} 段）
+            </button>
+          </template>
         </div>
-      </div>
-      <div class="btn-row">
-        <button
-          @click="generateSegments"
-          :disabled="actionLoading === 'generate' || !segments.some((s) => s.status === 'prompt_ready')"
-          class="btn"
-        >
-          {{ actionLoading === 'generate' ? '提交中...' : '重新提交待生成分镜' }}
-        </button>
-        <button
-          @click="compose"
-          :disabled="actionLoading === 'compose' || !segments.every((s) => s.status === 'succeeded' || s.status === 'approved')"
-          class="btn primary"
-        >
-          {{ actionLoading === 'compose' ? '合成中...' : '导出成片（本地合成）' }}
-        </button>
-        <button
-          @click="exportSegments"
-          :disabled="actionLoading === 'export' || progressStats.succeeded === 0"
-          class="btn"
-        >
-          {{ actionLoading === 'export' ? '打包中...' : '导出片段包（zip）' }}
-        </button>
-      </div>
-    </section>
-
-    <!-- 任务流水 -->
-    <section v-if="step === 'dashboard' && jobs.length > 0" class="card">
-      <h2>任务流水</h2>
-      <div v-for="job in jobs" :key="job.id" class="job-row">
-        <span :class="['job-status', job.status]">{{ job.status }}</span>
-        <span class="job-kind">{{ job.kind }}</span>
-        <span v-if="job.error" class="job-error">{{ job.error }}</span>
-        <span class="job-time">{{ new Date(job.createdAt).toLocaleTimeString() }}</span>
-      </div>
-    </section>
-
-    <section v-if="project?.finalVideoUrl" class="card">
-      <h2>成片预览</h2>
-      <video :src="project.finalVideoUrl" controls class="video-player"></video>
-    </section>
-  </div>
+      </section>
+      <section v-if="started && (stats.review || stats.approved)">
+        <h2>合成与导出</h2>
+        <p v-if="!allApproved">还有 {{ total - stats.approved }} 段未通过审核，全部通过后即可合成。</p>
+        <p v-else-if="latestTts?.status === 'succeeded'">已生成配音。</p>
+        <p v-else-if="latestTts?.status === 'failed'" role="alert">配音失败，可重新生成旁白或直接使用原声和字幕合成。{{ latestTts.error }}</p>
+        <p v-else>默认保留视频原声和字幕。<span v-if="hasNarration">也可以选择用 Edge TTS 生成旁白。</span></p>
+        <p v-if="latestCompose?.status === 'failed'" role="alert">{{ latestCompose.error }}</p>
+        <div class="actions">
+          <button v-if="allApproved && !finalVideo && hasNarration"
+            :disabled="locked || active" @click="generateTts">{{ action === 'tts' ? '配音中…' : '生成旁白（可选）' }}</button>
+          <button v-if="!finalVideo" class="primary" :disabled="locked || active || !allApproved"
+            @click="run('compose', () => api.compose(id))">
+            {{ ['queued','running'].includes(latestCompose?.status || '') ? '合成中…' : '本地合成成片' }}
+          </button>
+          <button :disabled="locked || active || stats.approved === 0" @click="exportSegments">
+            {{ action === 'export' ? '打包中…' : '导出已通过的 ' + stats.approved + ' 段（ZIP）' }}
+          </button>
+        </div>
+      </section>
+      <section v-if="finalVideo">
+        <h2>成片预览</h2>
+        <video :src="finalVideo" controls playsinline preload="metadata"></video>
+        <div class="actions">
+          <a :href="finalVideo" download>下载成片</a>
+          <a v-if="subtitles" :href="subtitles" download>下载字幕（SRT）</a>
+        </div>
+      </section>
+      <details v-if="jobs.length" class="card" @toggle="showHistory = ($event.target as HTMLDetailsElement).open">
+        <summary>任务记录（{{ jobs.length }}）</summary>
+        <div v-if="showHistory" class="text">
+          <p v-for="job in latestJobs" :key="job.id">
+            {{ dateFormat.format(new Date(job.createdAt)) }} · {{ job.provider }} · {{ job.kind }} · {{ statusText(job.status) }}
+            <span v-if="job.error" class="failed">{{ job.error }}</span>
+          </p>
+          <button v-if="historyLimit < jobs.length" @click="historyLimit += PAGE_SIZE">查看更早记录</button>
+        </div>
+      </details>
+    </template>
+  </main>
 </template>
 
 <style scoped>
-.page {
-  max-width: 860px;
-  margin: 0 auto;
-  padding: 32px 20px;
-  font-family: system-ui, -apple-system, sans-serif;
-}
-.header {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-.back {
-  border: 1px solid #d1d5db;
-  background: #fff;
-  border-radius: 8px;
-  padding: 6px 12px;
-  cursor: pointer;
-}
-.error {
-  color: #dc2626;
-  background: #fef2f2;
-  padding: 10px 14px;
-  border-radius: 8px;
-}
-.steps {
-  display: flex;
-  gap: 8px;
-  margin: 20px 0;
-}
-.step {
-  flex: 1;
-  text-align: center;
-  padding: 8px 4px;
-  border-radius: 8px;
-  background: #f3f4f6;
-  color: #9ca3af;
-  font-size: 13px;
-}
-.step.active {
-  background: #2563eb;
-  color: #fff;
-}
-.step.done {
-  background: #d1fae5;
-  color: #065f46;
-}
-.card {
-  border: 1px solid #e5e7eb;
-  border-radius: 12px;
-  padding: 20px;
-  margin-bottom: 20px;
-}
-.card h2 {
-  margin: 0 0 12px;
-  font-size: 18px;
-}
-.card h3 {
-  margin: 16px 0 8px;
-  font-size: 15px;
-}
-.hint {
-  color: #6b7280;
-  font-size: 13px;
-  margin: 4px 0 12px;
-}
-.btn {
-  padding: 10px 20px;
-  border: 1px solid #d1d5db;
-  border-radius: 8px;
-  background: #fff;
-  cursor: pointer;
-  font-size: 14px;
-}
-.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-.btn.primary {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #fff;
-}
-.btn-row {
-  display: flex;
-  gap: 12px;
-  margin-top: 12px;
-}
-.profile-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-.profile-grid .span2 {
-  grid-column: span 2;
-}
-.profile-grid b {
-  display: block;
-  color: #6b7280;
-  font-size: 12px;
-  margin-bottom: 2px;
-}
-.characters {
-  margin-top: 8px;
-}
-.char-card {
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  padding: 10px 14px;
-  margin-bottom: 8px;
-}
-.char-card .role {
-  margin-left: 8px;
-  font-size: 12px;
-  color: #2563eb;
-  background: #eff6ff;
-  padding: 2px 8px;
-  border-radius: 10px;
-}
-.char-card .anchor {
-  margin: 6px 0 0;
-  font-size: 13px;
-}
-.char-card .relations {
-  margin: 2px 0 0;
-  font-size: 12px;
-  color: #6b7280;
-}
-.slice {
-  border-left: 3px solid #2563eb;
-  padding: 8px 14px;
-  margin-bottom: 12px;
-  background: #f9fafb;
-  border-radius: 0 8px 8px 0;
-}
-.slice-head {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-}
-.emotion {
-  font-size: 12px;
-  background: #fef3c7;
-  color: #92400e;
-  padding: 1px 8px;
-  border-radius: 10px;
-}
-.duration {
-  margin-left: auto;
-  font-size: 12px;
-  color: #6b7280;
-}
-.event {
-  font-weight: 600;
-  margin: 6px 0 2px;
-}
-.slice-text {
-  font-size: 13px;
-  color: #4b5563;
-  margin: 4px 0;
-}
-.slice-meta {
-  display: flex;
-  gap: 16px;
-  font-size: 12px;
-  color: #6b7280;
-}
-.estimate .est-row {
-  display: flex;
-  justify-content: space-between;
-  padding: 8px 0;
-  border-bottom: 1px dashed #e5e7eb;
-}
-.est-row.total {
-  font-size: 17px;
-  border-bottom: none;
-}
-.progress-bar {
-  height: 10px;
-  background: #e5e7eb;
-  border-radius: 5px;
-  overflow: hidden;
-}
-.progress-fill {
-  height: 100%;
-  background: #2563eb;
-  transition: width 0.5s;
-}
-.progress-text {
-  margin: 8px 0 16px;
-  font-size: 14px;
-}
-.failed-text {
-  color: #dc2626;
-}
-.seg-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
-  gap: 8px;
-}
-.seg-cell {
-  text-align: center;
-  padding: 10px 4px;
-  border-radius: 8px;
-  background: #f3f4f6;
-  font-size: 13px;
-}
-.seg-cell.succeeded,
-.seg-cell.approved {
-  background: #d1fae5;
-  color: #065f46;
-}
-.seg-cell.queued,
-.seg-cell.submitted,
-.seg-cell.polling {
-  background: #dbeafe;
-  color: #1d4ed8;
-}
-.seg-cell.failed,
-.seg-cell.rejected {
-  background: #fee2e2;
-  color: #b91c1c;
-}
-.job-row {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  padding: 6px 0;
-  border-bottom: 1px dashed #f3f4f6;
-  font-size: 13px;
-}
-.job-status {
-  padding: 1px 8px;
-  border-radius: 10px;
-  font-size: 12px;
-}
-.job-status.succeeded {
-  background: #d1fae5;
-  color: #065f46;
-}
-.job-status.running,
-.job-status.queued {
-  background: #dbeafe;
-  color: #1d4ed8;
-}
-.job-status.failed {
-  background: #fee2e2;
-  color: #b91c1c;
-}
-.job-kind {
-  color: #4b5563;
-}
-.job-error {
-  color: #dc2626;
-  font-size: 12px;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.job-time {
-  margin-left: auto;
-  color: #9ca3af;
-  font-size: 12px;
-}
-.video-player {
-  width: 100%;
-  max-height: 480px;
-  border-radius: 8px;
-}
-.video-player.sample {
-  max-height: 360px;
-  margin-bottom: 8px;
-}
-.asset-section {
-  margin-top: 16px;
-  border-top: 1px dashed #e5e7eb;
-  padding-top: 12px;
-}
-.asset-card {
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  padding: 12px 14px;
-  margin-bottom: 10px;
-}
-.asset-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.asset-kind {
-  font-size: 12px;
-  padding: 1px 8px;
-  border-radius: 10px;
-}
-.asset-kind.character {
-  background: #ede9fe;
-  color: #5b21b6;
-}
-.asset-kind.scene {
-  background: #d1fae5;
-  color: #065f46;
-}
-.asset-done {
-  margin-left: auto;
-  font-size: 12px;
-  color: #059669;
-}
-.asset-desc {
-  margin: 6px 0;
-  font-size: 13px;
-  color: #4b5563;
-}
-.candidate-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: center;
-  margin-top: 8px;
-}
-.asset-img {
-  width: 96px;
-  height: 96px;
-  object-fit: cover;
-  border-radius: 8px;
-  border: 2px solid transparent;
-}
-.asset-img.candidate {
-  cursor: pointer;
-  border-color: #e5e7eb;
-}
-.asset-img.candidate:hover {
-  border-color: #2563eb;
-}
-.asset-img.selected {
-  border-color: #059669;
-}
-.btn.small {
-  padding: 6px 12px;
-  font-size: 13px;
-}
-.sample-confirm {
-  border: 1px solid #bfdbfe;
-  background: #eff6ff;
-  border-radius: 8px;
-  padding: 12px 16px;
-  margin-bottom: 16px;
-}
-.sample-confirm h3 {
-  margin: 0 0 4px;
+main { max-width: 880px; margin: 0 auto; padding: 20px; overflow-wrap: anywhere; }
+header, .actions, .steps { display: flex; gap: 10px; align-items: center; }
+header, .actions { flex-wrap: wrap; }
+h1 { font-size: 24px; margin: 8px 0; flex: 1; }
+h2 { font-size: 18px; margin: 0 0 12px; }
+h3 { font-size: 16px; }
+.steps { list-style: none; padding: 0; }
+.steps li { flex: 1; align-self: stretch; text-align: center; font-size: 14px; background: #f1f5f9; border-radius: 6px; padding: 8px 4px; }
+.steps .current, .primary { background: #2563eb; color: white; border-color: #2563eb; }
+.steps .done { background: #d1fae5; color: #065f46; }
+section, .card { padding: 18px; margin-bottom: 16px; border: 1px solid #e2e8f0; border-radius: 10px; }
+p, a, summary { font-size: 14px; line-height: 1.6; }
+summary { cursor: pointer; font-weight: 600; }
+a { color: #1d4ed8; }
+.text { white-space: pre-wrap; max-height: 320px; overflow: auto; }
+button { cursor: pointer; background: white; padding: 9px 14px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; }
+button:enabled:hover { border-color: #2563eb; }
+.notice, .error { padding: 10px 14px; border-radius: 8px; }
+.notice { color: #92400e; background: #fffbeb; }
+.error { position: sticky; top: 4px; z-index: 1; }
+.error, [role=alert], .failed { color: #b91c1c; background: #fef2f2; }
+progress, video { width: 100%; accent-color: #2563eb; max-height: 520px; }
+@media (max-width: 560px) {
+  main { padding: 12px; }
+  section, .card { padding: 12px; }
+  .steps { gap: 4px; }
+  .steps li { font-size: 12px; }
 }
 </style>

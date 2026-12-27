@@ -1,6 +1,6 @@
 /**
  * LLM 网关：封装统一的 LLM 调用接口。
- * 供 splitter / asset-extractor / prompt-builder 复用。
+ * 供原文分析、分场、分镜与资产提取复用。
  *
  * 配置走环境变量（.env.example 只留键名）：
  *   LLM_BASE_URL  — OpenAI 兼容 API 的 base URL（如 https://api.openai.com/v1）
@@ -31,7 +31,7 @@ export function getLastTokenUsage(): LLMTokenUsage | undefined {
 function getConfig() {
   const baseUrl = process.env.LLM_BASE_URL;
   const apiKey = process.env.LLM_API_KEY;
-  const model = process.env.LLM_MODEL ?? 'gpt-4o-mini';
+  const model = process.env.LLM_MODEL || 'gpt-4o-mini';
   if (!baseUrl || !apiKey) {
     throw new Error(
       'LLM 网关未配置：请设置 LLM_BASE_URL 和 LLM_API_KEY 环境变量',
@@ -44,12 +44,6 @@ function getConfig() {
 export function isLLMMockMode(): boolean {
   const v = (process.env.LLM_MOCK_MODE ?? '').toLowerCase();
   return v === 'true' || v === '1' || v === 'yes';
-}
-
-/** 简单标点分句（保留句末标点） */
-function splitSentences(text: string): string[] {
-  const matches = text.match(/[^。！？!?]+[。！？!?]?/g);
-  return matches ? matches.map((s) => s.trim()).filter(Boolean) : [text];
 }
 
 /** 中文人名粗提取：2~3 个连续汉字且非高频词 */
@@ -82,37 +76,6 @@ function stripInstructionPrefix(user: string): string {
   return idx >= 0 ? user.slice(idx + 2) : user;
 }
 
-/** 生成确定性 mock 分镜列表 */
-function mockSegments(text: string) {
-  const sentences = splitSentences(text);
-  const segments: Array<{
-    sourceText: string;
-    sceneSummary: string;
-    characterNames: string[];
-    emotion: string;
-    estimatedSeconds: number;
-    event: string;
-    characterState: string;
-    nextSceneHint: string;
-  }> = [];
-  for (let i = 0; i < sentences.length; i += 2) {
-    const group = sentences.slice(i, i + 2).join('');
-    const names = extractNames(group);
-    const isLast = i + 2 >= sentences.length;
-    segments.push({
-      sourceText: group,
-      sceneSummary: group.length > 20 ? group.slice(0, 20) + '…' : group,
-      characterNames: names,
-      emotion: '平静',
-      estimatedSeconds: Math.max(3, Math.min(10, Math.round(group.length / 4.5))),
-      event: group.slice(0, 15),
-      characterState: names.length > 0 ? `${names[0]}状态平稳（mock）` : '',
-      nextSceneHint: isLast ? '' : '场景延续（mock）',
-    });
-  }
-  return { segments };
-}
-
 /** 生成确定性 mock 资产 */
 function mockAssets(text: string) {
   const names = extractNames(text);
@@ -133,184 +96,67 @@ function mockAssets(text: string) {
   return { characters, scenes };
 }
 
-/** 生成确定性 mock 提示词包 */
-function mockPromptBundle(user: string) {
-  const styleMatch = user.match(/风格后缀（必须包含在 visual 末尾）：([^\n]+)/);
-  const styleSuffix = styleMatch ? styleMatch[1].trim() : '';
-  const srcMatch = user.match(/分镜原文：([^\n]+)/);
-  const src = srcMatch ? srcMatch[1].trim() : '';
-  const names = extractNames(src);
-  const anchor = names.length > 0 ? `, ${names[0]} character anchor` : '';
-  const visual = `cinematic shot of ${src || 'scene'}${anchor}, ${styleSuffix}`.trim();
-  const narration = src.length > 40 ? src.slice(0, 40) : src;
-  return {
-    camera: '中景，缓慢推进（mock）',
-    visual,
-    narration,
-    subtitle: narration,
-  };
-}
-
-/** mock 模式下的确定性响应 */
 function mockLLMResponse(system: string, user: string): string {
-  if (system.includes('分镜师')) {
-    return JSON.stringify(mockSegments(stripInstructionPrefix(user)));
+  const text = user.split('小说原文：\n').at(-1) ?? user;
+  if (system.includes('资产提取器')) return JSON.stringify(mockAssets(stripInstructionPrefix(user)));
+  if (system.includes('影视编剧')) {
+    return JSON.stringify({ scenes: [{ sceneNo: 1, location: '模拟场景', timeOfDay: '', lighting: '',
+      characters: [], emotion: '', content: text, sourceText: text }] });
   }
-  if (system.includes('资产提取器')) {
-    return JSON.stringify(mockAssets(stripInstructionPrefix(user)));
-  }
-  if (system.includes('提示词工程师')) {
-    return JSON.stringify(mockPromptBundle(user));
-  }
-  return JSON.stringify({ text: 'mock response' });
+  return JSON.stringify({ genre: '模拟分析', mainPlot: text.slice(0, 50), characters: [] });
 }
 
-/**
- * 调用 LLM，返回纯文本响应。
- * JSON 模式下解析失败自动重试 1 次（追加格式修正指令），仍失败则抛错。
- */
-export async function callLLM(options: CallLLMOptions): Promise<string> {
-  const { system, user, responseFormat, temperature } = options;
-
-  // mock 模式：直接返回确定性数据，不访问网络
+/** JSON 直接返回解析结果。仅对格式错误修正一次，网络和 HTTP 错误不自动重复提交。 */
+async function complete(options: CallLLMOptions) {
+  const { system, user, responseFormat } = options;
+  const json = responseFormat === 'json';
   if (isLLMMockMode()) {
     const content = mockLLMResponse(system, user);
-    lastUsage = {
-      promptTokens: system.length + user.length,
-      completionTokens: content.length,
-      totalTokens: system.length + user.length + content.length,
-    };
-    console.log(
-      `[llm-gateway] MOCK MODE tokens=${JSON.stringify(lastUsage)}`,
-    );
-    if (responseFormat === 'json') {
-      try {
-        JSON.parse(content);
-        return content;
-      } catch {
-        throw new Error('LLM mock 模式返回内容不是合法 JSON');
-      }
-    }
-    return content;
+    lastUsage = { promptTokens: system.length + user.length, completionTokens: content.length,
+      totalTokens: system.length + user.length + content.length };
+    return { content, value: json ? JSON.parse(content) : undefined };
   }
-
   const { baseUrl, apiKey, model } = getConfig();
-
-  const messages = [
-    { role: 'system' as const, content: system },
-    { role: 'user' as const, content: user },
-  ];
-
-  const body: Record<string, unknown> = {
-    model,
-    messages,
-    temperature: temperature ?? 0.7,
-  };
-  if (responseFormat === 'json') {
-    body.response_format = { type: 'json_object' };
-  }
-
-  const url = baseUrl.endsWith('/')
-    ? baseUrl + 'chat/completions'
-    : baseUrl + '/chat/completions';
-
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!resp.ok) {
-    const errText = await resp.text();
-    throw new Error(`LLM API 错误 ${resp.status}: ${errText}`);
-  }
-
-  const data = (await resp.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-  };
-
-  const content = data.choices?.[0]?.message?.content ?? '';
-
-  // 记录 token 用量
-  lastUsage = {
-    promptTokens: data.usage?.prompt_tokens,
-    completionTokens: data.usage?.completion_tokens,
-    totalTokens: data.usage?.total_tokens,
-  };
-  console.log(
-    `[llm-gateway] model=${model} tokens=${JSON.stringify(lastUsage)}`,
-  );
-
-  // JSON 模式：验证并重试
-  if (responseFormat === 'json') {
+  const url = baseUrl.replace(/\/+$/, '') + '/chat/completions';
+  const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
+  for (let attempt = 0; ; attempt++) {
+    const resp = await fetch(url, {
+      signal: AbortSignal.timeout(90_000),
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ model, messages, temperature: attempt ? 0 : options.temperature ?? 0.7,
+        response_format: json ? { type: 'json_object' } : undefined }),
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel();
+      throw new Error(`LLM API 错误 ${resp.status}，请检查模型及服务配置`);
+    }
+    const data = await resp.json() as {
+      choices?: Array<{ message?: { content?: string } }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+    };
+    const content = data.choices?.[0]?.message?.content ?? '';
+    lastUsage = { promptTokens: data.usage?.prompt_tokens, completionTokens: data.usage?.completion_tokens,
+      totalTokens: data.usage?.total_tokens };
+    if (!json) return { content };
     try {
-      JSON.parse(content);
-      return content;
+      // 兼容仅在外围附加 Markdown 围栏的网关，避免再次计费。
+      const raw = content.trim().replace(/^`{3}(?:json)?\s*([\s\S]*?)\s*`{3}$/i, '$1');
+      return { content: raw, value: JSON.parse(raw) };
     } catch {
-      // 重试 1 次：追加格式修正指令
-      console.warn('[llm-gateway] JSON 解析失败，追加修正指令重试');
-      const retryMessages = [
-        ...messages,
-        { role: 'assistant' as const, content },
-        {
-          role: 'user' as const,
-          content:
-            '你上面的回复不是合法 JSON。请只输出一个合法的 JSON 对象，不要包含任何 markdown 代码块标记或额外文字。',
-        },
-      ];
-      const retryBody: Record<string, unknown> = {
-        model,
-        messages: retryMessages,
-        temperature: 0,
-        response_format: { type: 'json_object' },
-      };
-      const retryResp = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(retryBody),
-      });
-      if (!retryResp.ok) {
-        const errText = await retryResp.text();
-        throw new Error(`LLM API 重试错误 ${retryResp.status}: ${errText}`);
-      }
-      const retryData = (await retryResp.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-      };
-      const retryContent = retryData.choices?.[0]?.message?.content ?? '';
-      lastUsage = {
-        promptTokens: retryData.usage?.prompt_tokens,
-        completionTokens: retryData.usage?.completion_tokens,
-        totalTokens: retryData.usage?.total_tokens,
-      };
-      console.log(
-        `[llm-gateway] retry tokens=${JSON.stringify(lastUsage)}`,
-      );
-      try {
-        JSON.parse(retryContent);
-        return retryContent;
-      } catch {
-        throw new Error(
-          'LLM JSON 模式重试后仍无法解析：返回内容不是合法 JSON',
-        );
-      }
+      if (attempt) throw new Error('LLM JSON 模式重试后仍无法解析');
+      messages.push({ role: 'assistant', content },
+        { role: 'user', content: '请修正格式，只返回合法 JSON 对象，保留原始内容。' });
     }
   }
-
-  return content;
 }
 
-/** 便捷方法：调用 LLM 并直接解析为 JSON 对象 */
+export async function callLLM(options: CallLLMOptions): Promise<string> {
+  return (await complete(options)).content;
+}
+
 export async function callLLMAsJSON<T = unknown>(
   options: Omit<CallLLMOptions, 'responseFormat'>,
 ): Promise<T> {
-  const raw = await callLLM({ ...options, responseFormat: 'json' });
-  return JSON.parse(raw) as T;
+  return (await complete({ ...options, responseFormat: 'json' })).value as T;
 }

@@ -1,33 +1,46 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { ROOT_DIR, STORAGE_DIR } from '../storage';
 
 /**
  * 数据库文件默认落在仓库根 storage/pivideo.db（.gitignore 已排除 storage/）。
  * 可用环境变量 PIVIDEO_DB_PATH 覆盖（api / worker 共用同一份数据）。
  */
-const DEFAULT_DB_PATH = resolve(
-  fileURLToPath(new URL('../../../storage/pivideo.db', import.meta.url)),
-);
-
 export function resolveDbPath(): string {
-  return process.env.PIVIDEO_DB_PATH ?? DEFAULT_DB_PATH;
+  const path = process.env.PIVIDEO_DB_PATH;
+  if (path === ':memory:') return path;
+  return path ? resolve(ROOT_DIR, path) : resolve(STORAGE_DIR, 'pivideo.db');
 }
 
 export function openDb(dbPath: string = resolveDbPath()): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
   return db;
 }
 
-/**
- * 服务启动时自动建表（幂等）。
- * 表结构说明见 docs/development-tasks.md T-01；字段变更必须同步更新该文档。
- */
+/** 只在同步数据库操作期间持有写锁。 */
+export function transaction<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+/** 服务启动时自动建表（幂等）。字段变更同步更新 docs/development-tasks.md 的 T-01。 */
 export function migrate(db: DatabaseSync): void {
+  transaction(db, () => migrateTables(db));
+}
+
+function migrateTables(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS video_projects (
       id           TEXT PRIMARY KEY,
@@ -190,4 +203,16 @@ export function migrate(db: DatabaseSync): void {
   if (!jobExisting.has('provider_model')) {
     db.exec('ALTER TABLE video_jobs ADD COLUMN provider_model TEXT');
   }
+  if (!jobExisting.has('lease_until')) {
+    db.exec('ALTER TABLE video_jobs ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0');
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_video_jobs_queue ON video_jobs(status,kind,priority DESC,created_at);
+    CREATE INDEX IF NOT EXISTS idx_video_jobs_segment ON video_jobs(segment_id,status,kind);
+    CREATE INDEX IF NOT EXISTS idx_video_jobs_status_project ON video_jobs(status,project_id,kind);
+    CREATE INDEX IF NOT EXISTS idx_video_jobs_latest_video ON video_jobs(segment_id)
+      WHERE kind IN ('t2v','i2v');
+    CREATE INDEX IF NOT EXISTS idx_video_jobs_nonvideo ON video_jobs(project_id)
+      WHERE kind NOT IN ('t2v','i2v');
+  `);
 }

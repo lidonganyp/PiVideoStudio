@@ -4,7 +4,8 @@ import type { ShotClass } from './providers/router';
 
 export type AspectRatio = '9:16' | '16:9';
 
-export type StyleTemplate = 'narration' | 'motion-comic' | 'commentary';
+export const STYLES = ['narration', 'motion-comic', 'commentary', 'xianxia'] as const;
+export type StyleTemplate = typeof STYLES[number];
 
 export type { ShotClass, QualityTier } from './providers/router';
 
@@ -145,6 +146,11 @@ export interface Segment {
 /** 30s 叙事块内的单个镜头计划 */
 export interface ShotPlan {
   shotNo: number;
+  /** 系统从原文提取的连续片段，旧分镜可能没有此字段 */
+  sourceText?: string;
+  simulated?: boolean;
+  /** 逐句对白对应的说话人。没有可靠依据时留空。 */
+  speakers?: string[];
   /** 时间码，如 '0-3s' */
   timeRange: string;
   /** 景别：空镜/近景/中近景/中景/远景/特写 */
@@ -158,6 +164,8 @@ export interface ShotPlan {
 }
 
 export interface PromptBundle {
+  /** H3 参考图按图片编号固定顺序，避免重做时错配人物。 */
+  h3References?: string[];
   camera: string;
   visual: string;
   negative?: string;
@@ -227,7 +235,7 @@ export interface PromptBundleV2 {
     style: string;
   };
   negative: string;
-  /** 组装后的最终英文提示词 */
+  /** 组装后的供应商提示词 */
   finalPrompt: string;
   /** 实际生成所用模型 */
   modelUsed?: string;

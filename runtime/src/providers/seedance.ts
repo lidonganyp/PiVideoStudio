@@ -1,3 +1,4 @@
+import { referenceUrl } from './input';
 import type {
   ProviderCapability,
   QueryResult,
@@ -24,7 +25,7 @@ import type {
  * - SEEDANCE_API_KEY
  * - SEEDANCE_MODEL（默认 seedance-2.5；由 router 按镜头类型分流时经 SEEDANCE_MODEL 覆盖）
  * - SEEDANCE_RESOLUTION（默认 720p，2.5 可升 1080p）
- * - SEEDANCE_RATIO（默认 16:9）
+ * - 画幅来自项目设置
  */
 export class SeedanceProvider implements VideoProvider {
   name = 'seedance';
@@ -41,14 +42,12 @@ export class SeedanceProvider implements VideoProvider {
   private token: string;
   private model: string;
   private resolution: string;
-  private ratio: string;
 
   constructor(modelOverride?: string) {
     this.baseUrl = process.env.SEEDANCE_BASE_URL ?? 'https://ark.cn-beijing.volces.com';
     this.token = process.env.SEEDANCE_API_KEY ?? '';
     this.model = modelOverride ?? process.env.SEEDANCE_MODEL ?? 'seedance-2.5';
     this.resolution = process.env.SEEDANCE_RESOLUTION ?? '720p';
-    this.ratio = process.env.SEEDANCE_RATIO ?? '16:9';
     if (!this.token) {
       throw new Error('SEEDANCE_API_KEY 未设置，请在 .env 中配置 Seedance API Key');
     }
@@ -60,9 +59,7 @@ export class SeedanceProvider implements VideoProvider {
     // 首帧参考（首帧链）优先于角色参考图
     const firstFrame = job.firstFramePath ?? job.referenceImagePath;
     if (firstFrame) {
-      const imageUrl = firstFrame.startsWith('http')
-        ? firstFrame
-        : `${process.env.PIVIDEO_WEB_URL ?? 'http://localhost:5173'}/files/${firstFrame.replace(/^storage\//, '')}`;
+      const imageUrl = referenceUrl(firstFrame);
       content.push({ type: 'image_url', image_url: { url: imageUrl } });
     }
     content.push({ type: 'text', text: job.prompt });
@@ -70,11 +67,12 @@ export class SeedanceProvider implements VideoProvider {
       model: this.model,
       content,
       duration: Math.min(Math.max(job.estimatedSeconds, 5), this.capability.maxDuration),
-      ratio: this.ratio,
+      ratio: job.aspectRatio,
       resolution: this.resolution,
     };
     console.log(`[seedance-provider] submit segmentId=${job.segmentId} model=${this.model}`);
     const resp = await fetch(url, {
+      signal: AbortSignal.timeout(60_000),
       method: 'POST',
       headers: {
         Authorization: `Bearer ${this.token}`,
@@ -98,9 +96,11 @@ export class SeedanceProvider implements VideoProvider {
   async query(providerJobId: string): Promise<QueryResult> {
     const url = `${this.baseUrl}/api/v3/contents/generations/tasks/${providerJobId}`;
     const resp = await fetch(url, {
+      signal: AbortSignal.timeout(60_000),
       headers: { Authorization: `Bearer ${this.token}` },
     });
     if (!resp.ok) {
+      if (resp.status === 429 || resp.status >= 500) throw new Error('查询暂不可用 HTTP ' + resp.status);
       const errText = await resp.text().catch(() => '');
       return { status: 'failed', error: `Seedance query failed (${resp.status}): ${errText}` };
     }
@@ -115,7 +115,7 @@ export class SeedanceProvider implements VideoProvider {
     let status: QueryResult['status'];
     if (rawStatus === 'succeeded' || rawStatus === 'success' || rawStatus === 'done') {
       status = 'succeeded';
-    } else if (rawStatus === 'failed' || rawStatus === 'error') {
+    } else if (['failed','error','expired','cancelled','canceled'].includes(rawStatus)) {
       status = 'failed';
     } else if (rawStatus === 'running' || rawStatus === 'processing' || rawStatus === 'queued') {
       status = 'running';

@@ -5,11 +5,11 @@
  * 3. 只留最终版+最近草稿（清理过期中间版本与临时文件）
  */
 import type { DatabaseSync } from 'node:sqlite';
-import { existsSync, unlinkSync, readdirSync } from 'node:fs';
+import { existsSync, unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { STORAGE_DIR } from '../storage';
 import { callLLMAsJSON } from '../llm/gateway';
-import { listSegmentVersions } from '../store';
+import { getSegment, listSegmentVersions } from '../store';
 import type { Screenplay } from '../types';
 
 /** 内容安全审核结果 */
@@ -99,33 +99,8 @@ export function registerMusicAsset(
 }
 
 /**
- * 清理合成临时文件（v1.1）。
- * composer 合成过程中产生的 *_tmp.mp4 和 concat 文件在最终输出后应清理。
- */
-export function cleanupTempFiles(outputDir: string): { removed: string[] } {
-  const removed: string[] = [];
-  if (!existsSync(outputDir)) return { removed };
-  const files = readdirSync(outputDir);
-  for (const file of files) {
-    if (file.endsWith('_tmp.mp4') || file.endsWith('.concat.txt')) {
-      const fullPath = resolve(outputDir, file);
-      try {
-        unlinkSync(fullPath);
-        removed.push(file);
-      } catch {
-        // 忽略删除失败
-      }
-    }
-  }
-  if (removed.length > 0) {
-    console.log(`[compliance] 清理临时文件：${removed.join(', ')}`);
-  }
-  return { removed };
-}
-
-/**
  * 版本保留策略（v1.1）：只留最终版+最近草稿。
- * 清理 segment 的过期中间版本视频文件（保留 currentVersion 和 currentVersion-1）。
+ * 保留当前审核版本（可能是回滚后的旧版）和其余版本中最近的一个草稿。
  */
 export function pruneSegmentVersions(
   db: DatabaseSync,
@@ -133,9 +108,10 @@ export function pruneSegmentVersions(
 ): { pruned: string[] } {
   const versions = listSegmentVersions(db, segmentId);
   if (versions.length <= 2) return { pruned: [] };
-  // 按版本号降序，保留最新两个
-  const sorted = versions.sort((a, b) => b.version - a.version);
-  const toRemove = sorted.slice(2);
+  const current = getSegment(db, segmentId)?.currentVersion;
+  if (!current) return { pruned: [] };
+  // listSegmentVersions 按版本号升序返回。当前版本仍未写入快照时也必须保留。
+  const toRemove = versions.filter(v => v.version !== current).slice(0, -1);
   const pruned: string[] = [];
   const videoDir = resolve(STORAGE_DIR, 'videos', segmentId);
   for (const v of toRemove) {

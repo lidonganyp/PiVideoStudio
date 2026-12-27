@@ -3,10 +3,9 @@
  *
  * 设计理念：小说不是剧本，视频不是文字的直译。
  * 叙述性文字（如『她很伤心』）必须改写为可拍摄的内容
- * （如『她背对镜头，肩膀微微颤抖，一滴泪落在信纸上』）。
+ * （如『她背对镜头，肩膀微微颤抖，呼吸短促』）。
  *
- * 改写后的剧本作为后续叙事块拆分和提示词生成的输入，
- * 替代直接使用 rawText。
+ * 剧本只提供可视化建议。原文保留为分镜的唯一文字来源。
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { callLLMAsJSON } from '../llm/gateway';
@@ -25,7 +24,7 @@ const SYSTEM_PROMPT = `你是专业影视编剧。你的任务是将小说文本
 2. 对白保留原文，并标注情感指示（如：低声、颤抖、压抑怒意），格式为：角色名（情感指示）：台词
 3. 每场标注：location（地点）、timeOfDay（时间，如清晨/深夜/黄昏）、lighting（光源方向+色温，如『左侧窗光 5600K』）、characters（在场角色名列表）、emotion（情绪基调，一个词）
 4. 每场是一个完整戏剧单元：钩子 → 发展 → 落点
-5. 不增删情节，只改写表达方式。所有场景的 sourceText 按顺序拼接后能还原原文（允许标点差异）
+5. 不增删情节，只改写表达方式。所有场景的 sourceText 按顺序拼接后能还原原文（逐字保留标点和空白）
 6. 场景切换（地点/时间变化）必须分场
 
 输出格式：JSON 对象，包含 scenes 数组，每项含 sceneNo（从 1 开始）、location、timeOfDay、lighting、characters（字符串数组）、emotion、content（可拍摄的剧本正文）、sourceText（对应原文连续切片）。`;
@@ -39,6 +38,7 @@ export async function adaptScreenplay(db: DatabaseSync, projectId: string): Prom
   if (!project) {
     throw new Error(`项目不存在: ${projectId}`);
   }
+  if (project.status !== 'planning') throw new Error('请在规划阶段改写剧本');
   const rawText = project.novelSource.rawText;
   if (!rawText || rawText.trim().length === 0) {
     throw new Error('项目没有小说文本（novelSource.rawText 为空）');
@@ -71,26 +71,13 @@ export async function adaptScreenplay(db: DatabaseSync, projectId: string): Prom
     throw new Error('剧本化改写失败：LLM 未返回 scenes 数组');
   }
 
-  // 校验：所有场景 sourceText 拼接应覆盖原文（宽松校验，允许标点差异）
-  const merged = result.scenes.map((s) => s.sourceText ?? '').join('');
-  const normalized = (t: string) => t.replace(/[\s\p{P}\p{S}]/gu, '');
-  const coverage = normalized(merged).length / Math.max(normalized(rawText).length, 1);
-  if (coverage < 0.85) {
-    console.warn(
-      `[screenplay] sourceText 覆盖率 ${(coverage * 100).toFixed(1)}%，可能存在情节丢失`,
-    );
+  if (result.scenes.some(s => !s || typeof s.content !== 'string' || !s.content.trim()
+      || typeof s.sourceText !== 'string' || !s.sourceText.trim() || !Array.isArray(s.characters))
+      || result.scenes.map(s => s.sourceText).join('') !== rawText) {
+    throw new Error('剧本无法逐字对应小说，已保留原内容。可以直接按原文拆分。');
   }
-
-  // 存入项目（VideoProject.novelSource 扩展 screenplay 字段）
-  updateProject(db, projectId, {
-    novelSource: {
-      ...project.novelSource,
-      screenplay: result,
-    } as typeof project.novelSource,
-  });
-
-  console.log(
-    `[screenplay] projectId=${projectId} scenes=${result.scenes.length} coverage=${(coverage * 100).toFixed(1)}%`,
-  );
+  const latest = getProject(db, projectId);
+  if (!latest || latest.status !== 'planning') throw new Error('项目状态已变化，请刷新');
+  updateProject(db, projectId, { novelSource: { ...latest.novelSource, screenplay: result } });
   return result;
 }

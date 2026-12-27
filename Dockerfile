@@ -1,67 +1,55 @@
-# ========== Stage 1: ffmpeg static build ==========
-FROM jrottenberg/ffmpeg:4.4-alpine AS ffmpeg-builder
-
-# ========== Stage 2: build app ==========
-FROM node:22-alpine AS app-builder
-
-RUN apk add --no-cache python3 make g++ \
-    && corepack enable
-
+# syntax=docker/dockerfile:1
+FROM node:22-alpine AS workspace
 WORKDIR /app
-
-# Copy workspace root files
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* ./
-
-# Copy all package.json files for install
+RUN corepack enable
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY api/package.json api/
 COPY runtime/package.json runtime/
+COPY worker/package.json worker/
 COPY web/package.json web/
 
-# Install dependencies
-RUN pnpm install --frozen-lockfile || pnpm install
+FROM workspace AS web-build
+RUN pnpm --filter @pivideo/web install --frozen-lockfile
+COPY web/ web/
+RUN pnpm --filter @pivideo/web build
 
-# Copy source code
-COPY . .
+FROM nginx:stable-alpine AS web
+COPY --from=web-build /app/web/dist/ /usr/share/nginx/html/
+COPY <<'NGINX' /etc/nginx/conf.d/default.conf
+server {
+    listen 80;
+    root /usr/share/nginx/html;
+    location / { try_files $uri $uri/ /index.html; }
+    location ~ ^/(api|files)/ {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $api http://api:3100;
+        proxy_pass $api;
+        proxy_set_header Host $http_host;
+        proxy_read_timeout 30m;
+        proxy_buffering off;
+    }
+}
+NGINX
+RUN nginx -t
 
-# Build all packages
-RUN pnpm -r build
-
-# ========== Stage 3: production ==========
-FROM node:22-alpine AS production
-
-# Install ffmpeg from alpine repo (statically linked)
-RUN apk add --no-cache ffmpeg
-
-WORKDIR /app
-
-# Copy workspace root files
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* ./
-
-# Copy built packages
-COPY --from=app-builder /app/api/package.json api/
-COPY --from=app-builder /app/api/dist api/dist
-COPY --from=app-builder /app/runtime/package.json runtime/
-COPY --from=app-builder /app/runtime/dist runtime/dist
-COPY --from=app-builder /app/web/package.json web/
-COPY --from=app-builder /app/web/dist web/dist
-
-# Install production dependencies only
-RUN corepack enable \
-    && pnpm install --prod --frozen-lockfile || pnpm install --prod
-
-# Create storage directory
-RUN mkdir -p /app/storage
-
-# Environment defaults
-ENV NODE_ENV=production
-ENV PIVIDEO_DB_PATH=/app/storage/pivideo.db
-ENV PORT=3100
-
-# Expose API port
+# API 和 worker 均以 TS 源码运行，保留各自的 tsx 和工作区软链接。
+FROM workspace AS backend
+RUN apk add --no-cache ffmpeg font-noto-cjk su-exec \
+    && pnpm --filter @pivideo/api... --filter @pivideo/worker... install --frozen-lockfile \
+    && mkdir -p /app/storage && chown node:node /app/storage
+COPY api/ api/
+COPY runtime/ runtime/
+COPY worker/ worker/
+ENV NODE_ENV=production PIVIDEO_HOST=0.0.0.0 PORT=3100
+# Linux 首次绑定的空目录可能属于 root。只处理该空目录，保留现有素材的权限。
+COPY <<'START' /usr/local/bin/pivideo
+set -eu
+if [ "$(stat -c %u /app/storage)" = 0 ] && [ -z "$(ls -A /app/storage)" ]; then
+    chown node:node /app/storage
+fi
+exec su-exec "$(stat -c '%u:%g' /app/storage)" "$@"
+START
+RUN sed -i 's/\r$//' /usr/local/bin/pivideo
+ENTRYPOINT ["sh", "/usr/local/bin/pivideo"]
 EXPOSE 3100
-
-# Healthcheck
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD wget -qO- http://localhost:3100/api/health || exit 1
-
-CMD ["node", "api/dist/index.js"]
+CMD ["api/node_modules/.bin/tsx", "api/src/index.ts"]

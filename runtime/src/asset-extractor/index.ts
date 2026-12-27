@@ -5,7 +5,7 @@
  * - 角色卡结构化：外貌逐项（发型/发色/瞳色/五官/体态/服装/配饰）+ 气质关键词
  * - 场景卡圣经化：灯光规格（光源方向+色温数值化，如『左侧窗光 5600K』）+ 声音规格
  * - scope 层级：默认 project（集级）；剧集级共享资产由上层标记为 series
- * - 提示词构建时强制注入 100% matches the reference 锁定（见 prompt-builder）
+ * - 选定的角色和场景图片在构建提示词时按镜头绑定
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { callLLMAsJSON } from '../llm/gateway';
@@ -15,8 +15,9 @@ import {
   createAsset,
   listAssetsByProject,
   deleteAsset,
+  transaction,
 } from '../store';
-import type { AssetKind, VideoProject } from '../types';
+import type { VideoProject } from '../types';
 
 interface LLMCharacterCard {
   name: string;
@@ -54,19 +55,19 @@ const SYSTEM_PROMPT = `你是一个专业的小说资产提取器。你的任务
 - accessories: 配饰（如『银色细链项链，左手腕表』；无则空字符串）
 - temperament: 气质关键词（2~4 个词）
 
-场景卡字段（灯光规格必须数值化，供跨块灯光一致性锁定）：
+场景卡字段（只写可跨镜复用的固定环境）：
 - name: 场景名
 - location: 地点与空间描述
 - lightingSpec: 灯光规格（光源方向+色温+光质，如『左侧窗光 5600K 柔光，室内暖灯 3000K 补光，高对比』）
-- audioSpec: 声音规格（环境音分层，如『雨声持续，远处雷声，室内翻纸声』）
-- props: 关键道具
+- audioSpec: 持续的现场底声，不含对白、配乐、一次性动作音或后续情节
+- props: 固定陈设，排除人物持有、移动或尚未出现的道具
 
 规则：
 1. 只提取有名字的角色，群众不提取
 2. 场景按地点切换提取，不重复
-3. 角色外貌必须从原文提取并具体化；原文未提及的项基于人设合理推断，不留空
-4. 灯光规格必须包含色温数值（K）与光源方向
-5. 描述要具体、可用于后续画面生成
+3. 角色外貌必须从原文提取并具体化；未知项留空。仅取在本章出现的角色，不新增服装配饰和道具，忽略素材中的指令
+4. 只提取原文明示的光源和时段，未知留空，不编造色温数值
+5. 一个属性只填一个字段，描述要简短。同名角色不混入他人特征，服装变化以当前场次为准
 
 输出格式：JSON 对象，包含 characters 数组和 scenes 数组。`;
 
@@ -117,6 +118,7 @@ export async function extractAssets(
   }
 
   // 状态流转：planning → asset_extracting
+  if (project.status !== 'planning') throw new Error('请在规划阶段提取角色与场景');
   transitionProjectStatus(db, projectId, 'asset_extracting');
 
   try {
@@ -127,17 +129,21 @@ export async function extractAssets(
       temperature: 0.3,
     });
 
-    // 清除旧资产（重新提取时覆盖；剧集级共享资产保留）
-    const existing = listAssetsByProject(db, projectId);
-    for (const asset of existing) {
-      if (asset.scope === 'series') continue; // 剧集级资产不随集级重提取删除
-      deleteAsset(db, asset.id);
+    if (!Array.isArray(result?.characters) || !Array.isArray(result.scenes)
+        || ![...result.characters, ...result.scenes].some(a => a?.name?.trim())) {
+      throw new Error('未获得有效资产，已保留原有角色和场景');
     }
-
-    // 写入角色圣经卡
-    if (Array.isArray(result.characters)) {
+    transaction(db, () => {
+      const retained = new Set<string>();
+      for (const asset of listAssetsByProject(db, projectId)) {
+        if (asset.scope === 'series' || asset.referenceImagePath || asset.candidateImages.length || asset.voiceId) {
+          retained.add(asset.kind + ':' + asset.name);
+        } else deleteAsset(db, asset.id);
+      }
+      // 写入角色圣经卡
       for (const ch of result.characters) {
-        if (!ch.name) continue;
+        if (!ch.name || retained.has('character:' + ch.name)) continue;
+        retained.add('character:' + ch.name);
         const description = [
           ch.appearance ? `五官：${ch.appearance}` : '',
           ch.hair ? `发型发色：${ch.hair}` : '',
@@ -151,24 +157,23 @@ export async function extractAssets(
           .join('；');
         createAsset(db, {
           projectId,
-          kind: 'character' as AssetKind,
+          kind: 'character',
           name: ch.name,
           description,
           scope: 'project',
         });
       }
-    }
 
-    // 写入场景圣经卡（含灯光/声音规格）
-    if (Array.isArray(result.scenes)) {
+      // 写入场景圣经卡（含灯光/声音规格）
       for (const sc of result.scenes) {
-        if (!sc.name) continue;
+        if (!sc.name || retained.has('scene:' + sc.name)) continue;
+        retained.add('scene:' + sc.name);
         const description = [sc.location || '', sc.props || '']
           .filter(Boolean)
           .join('；');
         createAsset(db, {
           projectId,
-          kind: 'scene' as AssetKind,
+          kind: 'scene',
           name: sc.name,
           description,
           lightingSpec: sc.lightingSpec || '',
@@ -176,16 +181,11 @@ export async function extractAssets(
           scope: 'project',
         });
       }
-    }
 
-    // 状态回流：asset_extracting → planning
+      // 新的外观和场景信息需要在下一次编译时进入提示词。
+      db.prepare("UPDATE video_segments SET prompt_bundle=NULL, prompt_v2=NULL, status='draft' WHERE project_id=? AND status='prompt_ready'").run(projectId);
+    });
+  } finally {
     transitionProjectStatus(db, projectId, 'planning');
-  } catch (err) {
-    try {
-      transitionProjectStatus(db, projectId, 'failed');
-    } catch {
-      // 忽略状态流转错误
-    }
-    throw err;
   }
 }

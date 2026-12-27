@@ -32,6 +32,12 @@ interface SegmentRow {
 }
 
 function rowToSegment(row: SegmentRow): Segment {
+  const prompt: PromptBundle | undefined = row.prompt_bundle ? JSON.parse(row.prompt_bundle) : undefined;
+  const promptV2: PromptBundleV2 | undefined = row.prompt_v2 ? JSON.parse(row.prompt_v2) : undefined;
+  if (promptV2 && prompt) {
+    promptV2.finalPrompt ??= prompt.visual;
+    promptV2.negative ??= prompt.negative ?? '';
+  }
   return {
     id: row.id,
     projectId: row.project_id,
@@ -46,15 +52,11 @@ function rowToSegment(row: SegmentRow): Segment {
     nextSceneHint: row.next_scene_hint ?? '',
     status: row.status as SegmentStatus,
     currentVersion: row.current_version,
-    prompt: row.prompt_bundle
-      ? (JSON.parse(row.prompt_bundle) as PromptBundle)
-      : undefined,
+    prompt,
     shots: row.shots ? (JSON.parse(row.shots) as ShotPlan[]) : undefined,
     shotClass: (row.shot_class as ShotClass | null) ?? undefined,
     axisLock: row.axis_lock ?? undefined,
-    promptV2: row.prompt_v2
-      ? (JSON.parse(row.prompt_v2) as PromptBundleV2)
-      : undefined,
+    promptV2,
   };
 }
 

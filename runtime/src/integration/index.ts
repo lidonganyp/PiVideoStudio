@@ -59,13 +59,14 @@ export async function loginNovelStudio(
 ): Promise<{ accessToken: string; user?: unknown }> {
   const url = `${getBaseUrl()}/auth/login`;
   const resp = await fetch(url, {
+    signal: AbortSignal.timeout(30_000),
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email, password }),
   });
   if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    throw new Error(`PiNovelStudio 登录失败: HTTP ${resp.status} ${errText.slice(0, 200)}`);
+    await resp.body?.cancel();
+    throw new Error(`PiNovelStudio 登录失败 HTTP ${resp.status}`);
   }
   return (await resp.json()) as { accessToken: string; user?: unknown };
 }
@@ -77,7 +78,7 @@ export async function listNovelProjects(
   token?: string,
 ): Promise<{ items: NovelProject[]; total: number; page: number; pageSize: number }> {
   const url = `${getBaseUrl()}/projects?page=${page}&pageSize=${pageSize}`;
-  const resp = await fetch(url, { headers: getAuthHeaders(token) });
+  const resp = await fetch(url, { signal: AbortSignal.timeout(30_000), headers: getAuthHeaders(token) });
   if (!resp.ok) {
     throw new Error(`拉取小说项目失败: HTTP ${resp.status}`);
   }
@@ -98,6 +99,7 @@ export async function fetchChapters(
 ): Promise<NovelChapter[]> {
   const url = `${getBaseUrl()}/projects/${novelProjectId}/chapters`;
   const resp = await fetch(url, {
+    signal: AbortSignal.timeout(30_000),
     headers: getAuthHeaders(token),
   });
   if (!resp.ok) {
@@ -117,6 +119,7 @@ export async function fetchChapter(
 ): Promise<NovelChapter> {
   const url = `${getBaseUrl()}/projects/${novelProjectId}/chapters/${chapterId}`;
   const resp = await fetch(url, {
+    signal: AbortSignal.timeout(30_000),
     headers: getAuthHeaders(token),
   });
   if (!resp.ok) {
@@ -139,6 +142,7 @@ export async function syncBudgetLedger(
 ): Promise<void> {
   const url = `${getBaseUrl()}/novels/${novelProjectId}/budget`;
   const resp = await fetch(url, {
+    signal: AbortSignal.timeout(30_000),
     method: 'POST',
     headers: getAuthHeaders(token),
     body: JSON.stringify(ledgerEntry),

@@ -3,23 +3,15 @@ import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { getSegment, updateJob, listJobsByProject } from '../store';
+import { updateJob } from '../store';
 import type { Segment } from '../types';
+import { checkAdaptation } from './vision';
 
 const execFileAsync = promisify(execFile);
 
 /**
- * 自动 QC 三级分流（v1.1）：
- * - approved：高置信自动通过（无 issue）
- * - suspect：低置信问题，进入人工抽检池（10~20%）
- * - rejected：明确失败，驳回回流重生成
- *
- * 初期策略（阈值宽松）：
- * - 只做确定性元数据检查（ffprobe 时长/分辨率/文件完整性）
- * - 手部/唇形/角色一致性/灯光等视觉检查留 LLM 钩子
- *   （QC_VISION_LLM=true 且 LLM 网关支持视觉输入时启用），
- *   未启用时一律不因此驳回，最多标 suspect
- * - ENABLE_AUTO_QC=false 默认关闭，联调稳定后开启
+ * 文件、视频流和对白音轨为必检项。ENABLE_AUTO_QC 启用时长和分辨率提示。
+ * 视觉抽检单独开启，仅提供人工复核线索。技术质检通过仍需用户审核分镜。
  */
 
 export type QCVerdict = 'approved' | 'suspect' | 'rejected';
@@ -46,11 +38,6 @@ export function isAutoQCEnabled(): boolean {
   return process.env.ENABLE_AUTO_QC === 'true';
 }
 
-/** 视觉 LLM 检查是否启用（手部/唇形/角色一致性/灯光） */
-function isVisionLLMEnabled(): boolean {
-  return process.env.QC_VISION_LLM === 'true';
-}
-
 /** 人工抽检比例（0~1），默认 0.2（20%） */
 function humanSampleRate(): number {
   const rate = Number(process.env.QC_HUMAN_SAMPLE_RATE ?? '0.2');
@@ -69,6 +56,7 @@ export function shouldSampleForHumanReview(segmentId: string): boolean {
 }
 
 interface ProbeResult {
+  hasAudio: boolean;
   durationSeconds: number;
   width: number;
   height: number;
@@ -76,20 +64,21 @@ interface ProbeResult {
 
 async function probeVideo(videoPath: string): Promise<ProbeResult> {
   const { stdout } = await execFileAsync('ffprobe', [
-    '-v', 'error',
-    '-select_streams', 'v:0',
-    '-show_entries', 'stream=width,height:format=duration',
+    '-v', 'error', '-protocol_whitelist', 'file',
+    '-show_entries', 'stream=codec_type,width,height,duration:format=duration',
     '-of', 'json',
     videoPath,
-  ]);
+  ], { timeout: 15_000 });
   const data = JSON.parse(stdout) as {
-    streams?: Array<{ width?: number; height?: number }>;
+    streams?: Array<{ codec_type: string; width?: number; height?: number; duration?: string }>;
     format?: { duration?: string };
   };
+  const video = data.streams?.find(stream => stream.codec_type === 'video');
   return {
-    durationSeconds: Number(data.format?.duration ?? 0),
-    width: data.streams?.[0]?.width ?? 0,
-    height: data.streams?.[0]?.height ?? 0,
+    hasAudio: data.streams?.some(stream => stream.codec_type === 'audio') ?? false,
+    durationSeconds: Number(video?.duration ?? data.format?.duration ?? 0),
+    width: video?.width ?? 0,
+    height: video?.height ?? 0,
   };
 }
 
@@ -97,11 +86,13 @@ async function probeVideo(videoPath: string): Promise<ProbeResult> {
  * 对单个叙事块视频执行自动 QC。
  * @param segment 目标块
  * @param videoPath 已落盘的视频文件路径
+ * @param provider 任务记录的实际供应商，省略时仅执行本地检查
  * @returns QC 报告（verdict + issues + 是否需人工抽检）
  */
 export async function runQC(
   segment: Segment,
   videoPath: string,
+  provider?: string,
 ): Promise<QCReport> {
   const issues: QCIssue[] = [];
   const checkedAt = new Date().toISOString();
@@ -130,9 +121,16 @@ export async function runQC(
     };
   }
 
+  if (!probe.width || !probe.height || !Number.isFinite(probe.durationSeconds) || probe.durationSeconds <= 0) {
+    issues.push({ check: 'file', message: '未检测到有效视频流或时长', confidence: 1 });
+  }
+  if (segment.prompt?.lipSync === 'speak' && !probe.hasAudio) {
+    issues.push({ check: 'file', message: '本段有对白，视频缺少音轨', confidence: 1 });
+  }
+
   // 3. 时长偏差：与预估偏差 >40% 标 suspect（阈值宽松）
   const expected = segment.estimatedSeconds;
-  if (expected > 0 && probe.durationSeconds > 0) {
+  if (isAutoQCEnabled() && expected > 0 && probe.durationSeconds > 0) {
     const deviation = Math.abs(probe.durationSeconds - expected) / expected;
     if (deviation > 0.4) {
       issues.push({
@@ -144,7 +142,7 @@ export async function runQC(
   }
 
   // 4. 分辨率下限：低于 720p 标 suspect
-  if (probe.height > 0 && probe.height < 720) {
+  if (isAutoQCEnabled() && Math.min(probe.width, probe.height) < 720) {
     issues.push({
       check: 'resolution',
       message: `分辨率 ${probe.width}x${probe.height} 低于 720p`,
@@ -152,27 +150,19 @@ export async function runQC(
     });
   }
 
-  // 5. 视觉 LLM 钩子（手部/唇形/角色一致性/灯光/首尾帧衔接）
-  //    初期未启用：这些检查项不产生 issue，避免误判驳回。
-  //    启用后由 LLM 网关的视觉模型输出结构化 issue（后续改造接入）。
-  if (isVisionLLMEnabled()) {
-    // TODO: 接入视觉 LLM 检查（手部数量/唇形同步/角色一致性/灯光连续性）
-    // 初期占位：视觉检查结果仅标 suspect，不直接驳回
+  // 5. 仅允许明确开启、来源已知、文件合格的真实片段进入视觉抽检。
+  const failed = issues.some(issue => issue.check === 'file');
+  const vision = !failed && process.env.QC_VISION_LLM === 'true'
+    && (provider === 'minimax' || provider === 'seedance');
+  if (vision) {
+    issues.push(...await checkAdaptation(segment, videoPath, probe.durationSeconds));
   }
 
-  // 三级分流：
-  // - 无 issue → approved
-  // - 高置信 issue（confidence >= 0.85）→ rejected（初期阈值宽松，元数据检查很难达到 0.85，实际仅文件损坏会驳回）
-  // - 其余 → suspect
-  let verdict: QCVerdict = 'approved';
-  if (issues.length > 0) {
-    const hasHighConfidence = issues.some((i) => i.confidence >= 0.85);
-    verdict = hasHighConfidence ? 'rejected' : 'suspect';
-  }
+  const verdict: QCVerdict = failed ? 'rejected' : issues.length ? 'suspect' : 'approved';
 
   // 人工抽检：suspect 必检；approved 按比例抽检
   const needsHumanReview =
-    verdict === 'suspect' ||
+    vision || verdict === 'suspect' ||
     (verdict === 'approved' && shouldSampleForHumanReview(segment.id));
 
   return { verdict, issues, needsHumanReview, checkedAt };
@@ -187,12 +177,7 @@ export function persistQCResult(
   segmentId: string,
   report: QCReport,
 ): void {
-  const segment = getSegment(db, segmentId);
-  if (!segment) return;
-  const jobs = listJobsByProject(db, segment.projectId)
-    .filter((j) => j.segmentId === segmentId && j.status === 'succeeded')
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const latest = jobs[0];
-  if (!latest) return;
-  updateJob(db, latest.id, { qcResult: report.verdict });
+  const latest = db.prepare(`SELECT id FROM video_jobs WHERE segment_id=? AND status='succeeded'
+    AND kind IN ('t2v','i2v') ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(segmentId);
+  if (latest) updateJob(db, String(latest.id), { qcResult: report.verdict });
 }

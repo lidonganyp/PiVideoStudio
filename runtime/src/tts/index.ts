@@ -1,10 +1,13 @@
 /**
- * TTS 配音 + 字幕生成模块
+ * 按分镜生成 TTS，字幕在合成时使用实际视频时间轴。
  * 使用 node-edge-tts（Node.js 原生，无需 Python）
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdirSync, existsSync, writeFileSync, unlinkSync } from 'node:fs';
+import { mkdirSync, existsSync, renameSync, rmSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import type { Segment } from '../types';
 import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { EdgeTTS } from 'node-edge-tts';
@@ -57,73 +60,29 @@ async function generateAudio(
   }
 }
 
-/**
- * 用 ffprobe 获取音频时长（秒）
- */
-async function getAudioDuration(audioPath: string): Promise<number> {
+// 只缓存已验证的短音频时长。原样重试无需重复启动 ffprobe，替换或损坏文件后即失效。
+// 以实际字节为键，临时文件原子改名后也可命中。长音频仍直接探测，不整体读入内存。
+const audioDurations = new Map<string, number>();
+
+export async function getAudioDuration(audioPath: string): Promise<number> {
+  const key = (await stat(audioPath)).size <= 1024 * 1024
+    ? createHash('sha256').update(await readFile(audioPath)).digest('hex')
+    : undefined;
+  if (key) {
+    const cached = audioDurations.get(key);
+    if (cached !== undefined) return cached;
+  }
   const { stdout } = await execFileAsync('ffprobe', [
-    '-v', 'quiet',
-    '-print_format', 'json',
-    '-show_format',
-    audioPath,
-  ]);
-  const data = JSON.parse(stdout);
-  return parseFloat(data.format?.duration ?? '0');
-}
-
-/**
- * 生成 SRT 字幕文件
- */
-function generateSRT(
-  segments: Array<{ narration: string; duration: number }>,
-  outputPath: string,
-): void {
-  let srt = '';
-  let currentTime = 0;
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    const startTime = currentTime;
-    const endTime = currentTime + seg.duration;
-    srt += `${i + 1}\n`;
-    srt += `${formatSRTTime(startTime)} --> ${formatSRTTime(endTime)}\n`;
-    srt += `${seg.narration}\n\n`;
-    currentTime = endTime;
+    '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mp3',
+    '-show_entries', 'format=duration', '-of', 'csv=p=0', audioPath,
+  ], { timeout: 30_000 });
+  const seconds = Number(stdout.trim());
+  if (!(seconds > 0 && Number.isFinite(seconds))) throw new Error('配音文件时长无效，请重新生成配音');
+  if (key) {
+    if (audioDurations.size >= 512) audioDurations.delete(audioDurations.keys().next().value!);
+    audioDurations.set(key, seconds);
   }
-  writeFileSync(outputPath, srt, 'utf-8');
-}
-
-function formatSRTTime(seconds: number): string {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = Math.floor(seconds % 60);
-  const ms = Math.floor((seconds % 1) * 1000);
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
-}
-
-/**
- * 用 ffmpeg 合并多个音频文件为一个连续音频
- */
-async function concatAudioFiles(
-  audioPaths: string[],
-  outputPath: string,
-): Promise<void> {
-  const listFile = outputPath + '.concat.txt';
-  const lines = audioPaths.map((p) => `file '${p}'`);
-  writeFileSync(listFile, lines.join('\n') + '\n');
-  try {
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-f', 'concat',
-      '-safe', '0',
-      '-i', listFile,
-      '-c', 'copy',
-      outputPath,
-    ]);
-  } finally {
-    if (existsSync(listFile)) {
-      unlinkSync(listFile);
-    }
-  }
+  return seconds;
 }
 
 /**
@@ -157,80 +116,73 @@ function buildVoiceRegistry(
   return registry;
 }
 
-/**
- * 配音与字幕：为每个分镜生成旁白音频，合并为整片旁白，生成 SRT 字幕。
- */
-export async function generateTTS(
-  db: DatabaseSync,
-  projectId: string,
-): Promise<void> {
+/** 音色、文案或版本变化时不能复用旧配音。空旁白保留原声，尤其是对白镜头。 */
+export function narrationTracks(db: DatabaseSync, projectId: string, segments: Segment[]) {
+  const voices = buildVoiceRegistry(db, projectId);
+  const tracks = new Map<string, { text: string; voice: string; path: string }>();
+  for (const segment of segments) {
+    const text = (segment.prompt?.narration ?? segment.sourceText).trim();
+    if (!text) continue;
+    const lead = segment.characterNames.find(name => voices.has(name));
+    const voice = (lead && voices.get(lead)) || process.env.TTS_VOICE || 'zh-CN-YunyangNeural';
+    // node-edge-tts 将音色直接拼入 SSML 属性。
+    if (!/^[\w.-]{1,128}$/.test(voice)) throw new Error(`分镜 ${segment.order} 的配音音色无效`);
+    const fingerprint = createHash('sha256').update(JSON.stringify([voice, text])).digest('hex').slice(0, 20);
+    const filename = `${segment.id}_v${segment.currentVersion}_${fingerprint}.mp3`;
+    tracks.set(segment.id, { text, voice, path: resolve(STORAGE_DIR, 'audio', projectId, filename) });
+  }
+  return tracks;
+}
+
+/** TTS 在 API 请求内执行；异常退出时没有 worker 接管，下一次查询/请求释放中断的任务。 */
+export function expireStaleTts(db: DatabaseSync, projectId: string) {
+  const now = Date.now();
+  const cutoff = new Date(now - 5 * 60_000).toISOString();
+  return db.prepare(
+    `UPDATE video_jobs SET status = 'failed', error = '配音中断，请重新生成配音', updated_at = ?
+     WHERE project_id = ? AND kind = 'tts' AND status IN ('queued','running') AND updated_at < ?`,
+  ).run(new Date(now).toISOString(), projectId, cutoff).changes;
+}
+
+/** 不用语音长度覆盖已审核的镜头时长，也不单独拼接一条会在静默段漂移的音轨。 */
+export async function generateTTS(db: DatabaseSync, projectId: string): Promise<void> {
   const project = getProject(db, projectId);
-  if (!project) {
-    throw new Error(`项目不存在: ${projectId}`);
+  if (!project) throw new Error(`项目不存在: ${projectId}`);
+  if (['composing', 'delivering', 'done'].includes(project.status)) {
+    throw new Error('合成中或已交付的项目无法修改配音');
   }
   const segments = listSegmentsByProject(db, projectId);
-  if (segments.length === 0) {
-    throw new Error('没有分镜可生成配音');
-  }
+  if (!segments.length) throw new Error('没有分镜可生成配音');
 
-  const job = createJob(db, {
-    projectId,
-    kind: 'tts',
-    provider: 'edge-tts',
-  });
-
+  const tracks = narrationTracks(db, projectId, segments);
+  expireStaleTts(db, projectId);
+  const job = createJob(db, { projectId, kind: 'tts', provider: 'edge-tts' });
   try {
-    const audioDir = resolve(STORAGE_DIR, 'audio', projectId);
-    mkdirSync(audioDir, { recursive: true });
-
-    const ttsVoice = process.env.TTS_VOICE;
-    // Voice Registry：hybrid 策略下主角音色跨集锁定（角色资产卡 voiceId）
-    const voiceRegistry = buildVoiceRegistry(db, projectId);
-    const segmentDurations: Array<{ narration: string; duration: number }> = [];
-    const audioPaths: string[] = [];
-
-    for (const seg of segments) {
-      const narration = seg.prompt?.narration ?? seg.sourceText;
-      const audioPath = resolve(audioDir, `${seg.id}_v${seg.currentVersion}.mp3`);
-      // 主角音色：按块内出场角色查 Voice Registry，未注册回退默认音色
-      let segVoice = ttsVoice;
-      if (voiceRegistry.size > 0 && seg.characterNames.length > 0) {
-        const registered = seg.characterNames.find((name) => voiceRegistry.has(name));
-        if (registered) {
-          segVoice = voiceRegistry.get(registered);
+    updateJob(db, job.id, { status: 'running' });
+    mkdirSync(resolve(STORAGE_DIR, 'audio', projectId), { recursive: true });
+    const heartbeat = db.prepare("UPDATE video_jobs SET updated_at=? WHERE id=? AND status='running'");
+    for (const { path, text, voice } of tracks.values()) {
+      if (!heartbeat.run(new Date().toISOString(), job.id).changes) throw new Error('配音任务已过期');
+      if (existsSync(path)) {
+        try {
+          await getAudioDuration(path);
+          continue;
+        } catch {
+          // 仅在用户明确请求配音时重新生成损坏的缓存。
         }
       }
-      if (!existsSync(audioPath)) {
-        await generateAudio(narration, audioPath, segVoice);
+      const partial = `${path}.${job.id}.tmp.mp3`;
+      try {
+        await generateAudio(text, partial, voice);
+        await getAudioDuration(partial);
+        renameSync(partial, path);
+      } finally {
+        rmSync(partial, { force: true });
       }
-      const duration = await getAudioDuration(audioPath);
-      segmentDurations.push({ narration, duration });
-      audioPaths.push(audioPath);
-
-      // 更新分镜时长为实际音频时长
-      db.prepare('UPDATE video_segments SET estimated_seconds = ? WHERE id = ?').run(duration, seg.id);
     }
-
-    // 合并所有分镜音频为整片旁白
-    const narrationFullPath = resolve(audioDir, 'narration_full.mp3');
-    await concatAudioFiles(audioPaths, narrationFullPath);
-
-    // 生成 SRT 字幕
-    const srtPath = resolve(audioDir, 'subtitles.srt');
-    generateSRT(segmentDurations, srtPath);
-
-    updateJob(db, job.id, {
-      status: 'succeeded',
-    });
-    console.log(
-      `[tts] project ${projectId} done, ${segments.length} audio files, narration: ${narrationFullPath}, srt: ${srtPath}`,
-    );
+    updateJob(db, job.id, { status: 'succeeded' });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    updateJob(db, job.id, {
-      status: 'failed',
-      error: message,
-    });
+    updateJob(db, job.id, { status: 'failed', error: err instanceof Error ? err.message : String(err) });
     throw err;
   }
 }

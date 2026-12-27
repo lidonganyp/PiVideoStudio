@@ -11,6 +11,7 @@ export * from './compliance';
 export * from './splitter';
 export * from './prompt-builder';
 export * from './providers';
+export * from './providers/input';
 export * from './providers/router';
 export * from './asset-extractor';
 export * from './tts';

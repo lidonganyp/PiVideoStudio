@@ -1,48 +1,48 @@
-version: '3.8'
+x-backend: &backend
+  build:
+    context: .
+    target: backend
+  init: true
+  restart: unless-stopped
+  volumes:
+    - ./storage:/app/storage
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    NODE_ENV: production
+    PIVIDEO_STORAGE_DIR: /app/storage
+    PIVIDEO_DB_PATH: /app/storage/pivideo.db
+    PIVIDEO_HOST: 0.0.0.0
+    PORT: "3100"
+    VIDEO_PROVIDER: ${VIDEO_PROVIDER:-mock}
 
 services:
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: pivideo-api
+    <<: *backend
     ports:
-      - '3100:3100'
-    volumes:
-      - ./storage:/app/storage
-    environment:
-      - NODE_ENV=production
-      - PORT=3100
-      - VIDEO_PROVIDER=${VIDEO_PROVIDER:-mock}
-      - LLM_BASE_URL=${LLM_BASE_URL:-}
-      - LLM_API_KEY=${LLM_API_KEY:-}
-      - LLM_MODEL=${LLM_MODEL:-gpt-4o-mini}
-    restart: unless-stopped
-    depends_on:
-      - worker
+      - "127.0.0.1:3100:3100"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3100/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
 
   worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: pivideo-worker
-    command: ['node_modules/.bin/tsx', 'worker/src/index.ts']
-    volumes:
-      - ./storage:/app/storage
-    environment:
-      - NODE_ENV=production
-      - VIDEO_PROVIDER=${VIDEO_PROVIDER:-mock}
-    restart: unless-stopped
+    <<: *backend
+    command: ["worker/node_modules/.bin/tsx", "worker/src/index.ts"]
+    depends_on:
+      api:
+        condition: service_healthy
 
   web:
     build:
-      context: ./web
-      dockerfile: Dockerfile
-    container_name: pivideo-web
+      context: .
+      target: web
     ports:
-      - '5173:5173'
-    environment:
-      - NODE_ENV=production
+      - "127.0.0.1:5173:80"
     restart: unless-stopped
     depends_on:
-      - api
+      api:
+        condition: service_healthy

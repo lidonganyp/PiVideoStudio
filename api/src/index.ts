@@ -1,19 +1,13 @@
 import './env';
 import express from 'express';
-import { resolve, join, normalize, sep } from 'node:path';
+import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { enqueue, editPlan, clipPath, confirmReference } from './generation';
+import { allowedMedia, exportClips, publicMedia } from './media';
 import {
-  existsSync,
-  createReadStream,
-  statSync,
-  mkdirSync,
-  mkdtempSync,
-  copyFileSync,
-  readdirSync,
-  rmSync,
-} from 'node:fs';
-import { execFile } from 'node:child_process';
-import { tmpdir } from 'node:os';
-import {
+  STYLES,
+  transaction,
+  expireStaleTts,
   openDb,
   migrate,
   createProject,
@@ -24,20 +18,15 @@ import {
   buildPrompts,
   listJobsByProject,
   createJob,
-  updateJob,
-  getJob,
   getSegment,
   transitionSegmentStatus,
-  transitionProjectStatus,
-  getVideoProvider,
   extractAssets,
   listAssetsByProject,
   getAsset,
   updateAsset,
   getImageProvider,
-  insertSegmentVersion,
+  referencePrompt,
   listSegmentVersions,
-  updateSegment,
   generateTTS,
   getProjectCostSummary,
   analyzeStory,
@@ -47,8 +36,6 @@ import {
   listNovelProjects,
   fetchChapters,
   adaptScreenplay,
-  getFirstFrameRef,
-  getProviderByName,
   getQualityTier,
   createSeries,
   getSeries,
@@ -59,16 +46,24 @@ import {
   STORAGE_DIR,
   type CreateProjectInput,
 } from '@pivideo/runtime';
-import type { AspectRatio, StyleTemplate, VideoJob } from '@pivideo/runtime';
 
 const app = express();
-app.use(express.json());
+app.disable('x-powered-by');
+// 浏览器中的跨站表单也能 POST 空请求，不能让它触发生成或修改审核结果。
+app.use('/api', (req, res, next) => {
+  if (req.get('sec-fetch-site') === 'cross-site' && !['GET','HEAD'].includes(req.method)) {
+    res.status(403).json({ error: '请在工作台页面操作' });
+    return;
+  }
+  next();
+});
+app.use(express.json({ limit: '1mb' }));
 
 // 持久化层：SQLite（node:sqlite），启动时自动建表
 const db = openDb();
 migrate(db);
 
-app.get('/health', (_req, res) => {
+app.get(['/health', '/api/health'], (_req, res) => {
   res.json({ ok: true, service: 'pivideo-api' });
 });
 // 模型路由查询：返回当前质量档位与完整路由表；可选 ?shotClass= 查询单个镜头类型的路由
@@ -115,7 +110,10 @@ app.get('/api/series/:id', (req, res) => {
 });
 app.put('/api/series/:id', (req, res) => {
   const { title, episodeCount, storyBible } = req.body ?? {};
-  const series = updateSeries(db, req.params.id, { title, episodeCount, storyBible });
+  const series = updateSeries(db, req.params.id, {
+    ...(title !== undefined && { title }), ...(episodeCount !== undefined && { episodeCount }),
+    ...(storyBible !== undefined && { storyBible }),
+  });
   if (!series) {
     res.status(404).json({ error: 'not found' });
     return;
@@ -123,7 +121,12 @@ app.put('/api/series/:id', (req, res) => {
   res.json({ ok: true, series });
 });
 
-app.get('/api/projects', (_req, res) => {
+app.get('/api/projects', (req, res) => {
+  if (req.query.summary === '1') {
+    res.json(db.prepare(`SELECT id,title,style,aspect_ratio AS aspectRatio,status,created_at AS createdAt,
+      updated_at AS updatedAt FROM video_projects ORDER BY created_at DESC`).all());
+    return;
+  }
   res.json(listProjects(db));
 });
 
@@ -133,6 +136,13 @@ app.post('/api/projects', (req, res) => {
     res.status(400).json({ error: 'title is required' });
     return;
   }
+  if (typeof title !== 'string' || !title.trim() || title.length > 200 ||
+      typeof rawText !== 'string' || !rawText.trim() || !STYLES.includes(style ?? 'narration') ||
+      !['16:9','9:16'].includes(aspectRatio ?? '9:16') || !Array.isArray(chapterIds ?? []) ||
+      !Array.isArray(novelContext?.characters ?? []) || !Array.isArray(novelContext?.outline ?? [])) {
+    res.status(400).json({ error: '请检查项目名称、小说原文、风格和画幅' });
+    return;
+  }
   const input: CreateProjectInput = {
     title,
     novelSource: {
@@ -140,8 +150,8 @@ app.post('/api/projects', (req, res) => {
       rawText,
       ...(novelContext ? { novelContext } : {}),
     },
-    style: (style ?? 'narration') as StyleTemplate,
-    aspectRatio: (aspectRatio ?? '9:16') as AspectRatio,
+    style: style ?? 'narration',
+    aspectRatio: aspectRatio ?? '9:16',
   };
   const project = createProject(db, input);
   res.status(201).json(project);
@@ -155,16 +165,24 @@ app.get('/api/projects/:id', (req, res) => {
   }
   // 检查成片是否存在
   const finalPath = resolve(STORAGE_DIR, 'output', project.id, 'final.mp4');
-  const finalVideoUrl = existsSync(finalPath)
+  const finalVideoUrl = project.status === 'done' && existsSync(finalPath)
     ? `/files/output/${project.id}/final.mp4`
     : undefined;
-  res.json({ ...project, finalVideoUrl });
+  const srt = resolve(STORAGE_DIR, 'output', project.id, 'subtitles.srt');
+  const subtitleUrl = project.status === 'done' && existsSync(srt) ? publicMedia(srt) : undefined;
+  res.json({ ...project, subtitleUrl, finalVideoUrl,
+    draftAvailable: getVideoProviderName() === 'seedance' && routeShot('draft').model !== routeShot().model,
+    videoProvider: getVideoProviderName(), imageProvider: process.env.IMAGE_PROVIDER ?? 'mock' });
 });
 
 app.get('/api/projects/:id/segments', (req, res) => {
-  const project = getProject(db, req.params.id);
-  if (!project) {
+  if (!db.prepare('SELECT 1 FROM video_projects WHERE id=?').get(req.params.id)) {
     res.status(404).json({ error: 'not found' });
+    return;
+  }
+  if (req.query.summary === '1') {
+    res.json(db.prepare(`SELECT id,status,current_version AS currentVersion FROM video_segments
+      WHERE project_id=? ORDER BY seq_order`).all(req.params.id));
     return;
   }
   res.json(listSegmentsByProject(db, req.params.id));
@@ -182,7 +200,8 @@ app.post('/api/projects/:id/analyze-story', async (req, res) => {
 
 app.post('/api/projects/:id/estimate', (req, res) => {
   try {
-    const segments = listSegmentsByProject(db, req.params.id);
+    const segments = db.prepare('SELECT estimated_seconds AS estimatedSeconds FROM video_segments WHERE project_id=?')
+      .all(req.params.id) as Array<{ estimatedSeconds: number }>;
     if (segments.length === 0) {
       res.status(400).json({ error: '项目还没有分镜，请先完成场景切片' });
       return;
@@ -240,30 +259,41 @@ app.post('/api/projects/:id/extract-assets', async (req, res) => {
 });
 
 app.get('/api/projects/:id/assets', (req, res) => {
-  const project = getProject(db, req.params.id);
-  if (!project) {
+  if (!db.prepare('SELECT 1 FROM video_projects WHERE id=?').get(req.params.id)) {
     res.status(404).json({ error: 'not found' });
     return;
   }
   res.json(listAssetsByProject(db, req.params.id));
 });
 
+const pendingImages = new Set<string>();
 app.post('/api/assets/:id/generate-images', async (req, res) => {
+  if (pendingImages.has(req.params.id)) {
+    res.status(409).json({ error: '当前资产正在生成参考图，请勿重复提交' });
+    return;
+  }
+  pendingImages.add(req.params.id);
+  let release: (() => void) | undefined;
   try {
     const asset = getAsset(db, req.params.id);
     if (!asset) {
       res.status(404).json({ error: 'asset not found' });
       return;
     }
-    const provider = getImageProvider();
     const project = getProject(db, asset.projectId);
+    if (project?.status !== 'planning') {
+      res.status(409).json({ error: '请在生成视频前准备参考图' });
+      return;
+    }
+    const provider = getImageProvider();
     const submitResult = await provider.submit({
       assetId: asset.id,
-      prompt: asset.description,
-      aspectRatio: project?.aspectRatio ?? '16:9',
+      prompt: provider.name === 'minimax-image' ? referencePrompt(project, asset) : asset.description,
+      aspectRatio: project.aspectRatio,
     });
-    // 在线轮询等待候选图就绪（最多 30s，mock 模式约 2s）
-    const deadline = Date.now() + 30_000;
+    release = () => provider.release?.(submitResult.providerJobId);
+    const mock = provider.name === 'mock-image';
+    const deadline = Date.now() + (mock ? 30_000 : 180_000);
     let images: string[] = [];
     let lastError = '';
     while (Date.now() < deadline) {
@@ -276,11 +306,11 @@ app.post('/api/assets/:id/generate-images', async (req, res) => {
         lastError = query.error ?? 'image generation failed';
         break;
       }
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise((r) => setTimeout(r, mock ? 1000 : 3000));
     }
     if (images.length === 0) {
       res.status(500).json({
-        error: lastError || '候选图生成超时（30s），请重试',
+        error: lastError || `候选图等待超时，请核对任务 ${submitResult.providerJobId}，避免重复提交`,
       });
       return;
     }
@@ -291,114 +321,61 @@ app.post('/api/assets/:id/generate-images', async (req, res) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     res.status(500).json({ error: message });
+  } finally {
+    release?.();
+    pendingImages.delete(req.params.id);
   }
 });
 
 app.put('/api/assets/:id/select-image', (req, res) => {
   try {
-    const asset = getAsset(db, req.params.id);
+    const asset = confirmReference(db, req.params.id, req.body?.imagePath);
     if (!asset) {
       res.status(404).json({ error: 'asset not found' });
       return;
     }
-    const { imagePath } = req.body ?? {};
-    if (!imagePath) {
-      res.status(400).json({ error: 'imagePath is required' });
-      return;
-    }
-    // 确认选定图，同时清空候选列表
-    const updated = updateAsset(db, asset.id, {
-      referenceImagePath: imagePath,
-      candidateImages: [],
+    res.json({ ok: true, asset });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    res.status(message.includes('锁定') ? 409 : 400).json({ error: message });
+  }
+});
+
+app.post(['/api/segments/:id/approve', '/api/segments/:id/reject'], (req, res) => {
+  const decision = /\/approve\/?$/i.test(req.path) ? 'approved' : 'rejected';
+  try {
+    const segment = transaction(db, () => {
+      const seg = getSegment(db, req.params.id);
+      if (!seg) return;
+      if (req.body?.expectedVersion !== undefined && req.body.expectedVersion !== seg.currentVersion) {
+        throw new Error('分镜版本已更新，请刷新后核对新视频');
+      }
+      if (decision === 'approved' && !existsSync(clipPath(seg))) {
+        throw new Error('当前版本片段缺失，请重新生成');
+      }
+      return transitionSegmentStatus(db, seg.id, decision);
     });
-    res.json({ ok: true, asset: updated });
+    if (!segment) res.status(404).json({ error: '找不到分镜' });
+    else res.json({ ok: true, segment });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
+    res.status(409).json({ error: (err as Error).message });
   }
 });
 
-app.post('/api/segments/:id/approve', (req, res) => {
+app.put('/api/segments/:id/plan', (req, res) => {
   try {
-    const seg = getSegment(db, req.params.id);
-    if (!seg) {
-      res.status(404).json({ error: 'segment not found' });
-      return;
-    }
-    transitionSegmentStatus(db, seg.id, 'approved');
-    res.json({ ok: true, segment: getSegment(db, seg.id) });
+    res.json({ ok: true, segment: editPlan(db, req.params.id, req.body) });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
+    res.status(422).json({ error: (err as Error).message });
   }
 });
 
-app.post('/api/segments/:id/reject', (req, res) => {
+app.post('/api/segments/:id/regenerate', (req, res) => {
   try {
-    const seg = getSegment(db, req.params.id);
-    if (!seg) {
-      res.status(404).json({ error: 'segment not found' });
-      return;
-    }
-    transitionSegmentStatus(db, seg.id, 'rejected');
-    res.json({ ok: true, segment: getSegment(db, seg.id) });
+    const [job] = enqueue(db, { segmentId: req.params.id, expectedVersion: req.body?.expectedVersion, draft: req.body?.draft === true, prompt: req.body?.prompt });
+    res.json({ ok: true, job, segment: getSegment(db, req.params.id) });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
-  }
-});
-
-app.post('/api/segments/:id/regenerate', async (req, res) => {
-  try {
-    const seg = getSegment(db, req.params.id);
-    if (!seg) {
-      res.status(404).json({ error: 'segment not found' });
-      return;
-    }
-    insertSegmentVersion(db, {
-      segmentId: seg.id,
-      version: seg.currentVersion,
-      prompt: seg.prompt,
-    });
-    const { prompt } = req.body ?? {};
-    if (prompt) {
-      updateSegment(db, seg.id, { prompt });
-    }
-    db.prepare('UPDATE video_segments SET current_version = current_version + 1 WHERE id = ?').run(seg.id);
-    transitionSegmentStatus(db, seg.id, 'rejected');
-    transitionSegmentStatus(db, seg.id, 'queued');
-    const project = getProject(db, seg.projectId);
-    if (project) {
-      // 草稿-精修两段式（v1.1）：人工 regenerate=精修，按块 shotClass 走高能力模型；
-      // body 传 draft=true 时走 draft 档（低成本快速迭代）
-      const { draft } = req.body ?? {};
-      const route = draft === true ? routeShot('draft') : routeShot(seg.shotClass);
-      const provider = getProviderByName(route.provider, route.model);
-      const job = createJob(db, {
-        projectId: seg.projectId,
-        segmentId: seg.id,
-        kind: 't2v',
-        provider: route.provider,
-        priority: 2, // 人工确认：最高优先级出队
-      });
-      const submitResult = await provider.submit({
-        segmentId: seg.id,
-        prompt: prompt?.visual ?? seg.prompt?.visual ?? '',
-        negative: prompt?.negative ?? seg.prompt?.negative,
-        aspectRatio: project.aspectRatio,
-        estimatedSeconds: seg.estimatedSeconds,
-      });
-      updateJob(db, job.id, {
-        providerJobId: submitResult.providerJobId,
-        providerModel: route.model,
-        status: 'running',
-      });
-      transitionSegmentStatus(db, seg.id, 'submitted');
-    }
-    res.json({ ok: true, segment: getSegment(db, seg.id) });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
+    res.status(409).json({ error: (err as Error).message });
   }
 });
 
@@ -408,7 +385,9 @@ app.get('/api/segments/:id/versions', (req, res) => {
     res.status(404).json({ error: 'segment not found' });
     return;
   }
-  res.json(listSegmentVersions(db, seg.id));
+  res.json(listSegmentVersions(db, seg.id).map(v => ({ ...v,
+    videoPath: v.videoPath && publicMedia(v.videoPath), audioPath: v.audioPath && publicMedia(v.audioPath),
+  })));
 });
 
 app.post('/api/projects/:id/generate-tts', async (req, res) => {
@@ -421,257 +400,59 @@ app.post('/api/projects/:id/generate-tts', async (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/generate-sample', async (req, res) => {
+app.post('/api/projects/:id/generate-sample', (req, res) => {
   try {
-    const projectId = req.params.id;
-    const project = getProject(db, projectId);
-    if (!project) {
-      res.status(404).json({ error: 'not found' });
-      return;
-    }
-    const segments = listSegmentsByProject(db, projectId);
-    const ready = segments.filter((s) => s.status === 'prompt_ready');
-    if (ready.length === 0) {
-      res.status(400).json({ error: '没有 prompt_ready 状态的分镜，请先生成提示词' });
-      return;
-    }
-    // 只取第一个待生成分镜作为样片
-    const sample = ready[0];
-    const provider = getVideoProvider();
-    transitionProjectStatus(db, projectId, 'segment_generating');
-    transitionSegmentStatus(db, sample.id, 'queued');
-    const job = createJob(db, {
-      projectId,
-      segmentId: sample.id,
-      kind: 't2v',
-      provider: provider.name,
-    });
-    try {
-      const submitResult = await provider.submit({
-        segmentId: sample.id,
-        prompt: sample.prompt?.visual ?? '',
-        negative: sample.prompt?.negative,
-        aspectRatio: project.aspectRatio,
-        estimatedSeconds: sample.estimatedSeconds,
-      });
-      updateJob(db, job.id, {
-        providerJobId: submitResult.providerJobId,
-        status: 'running',
-      });
-      transitionSegmentStatus(db, sample.id, 'submitted');
-    } catch (err) {
-      // 提交失败（如 429 限流）：回滚 job/segment 状态，避免卡死（failed 可经 regenerate 恢复）
-      const message = err instanceof Error ? err.message : String(err);
-      updateJob(db, job.id, { status: 'failed', error: message });
-      transitionSegmentStatus(db, sample.id, 'failed');
-      res.status(502).json({ error: `样片提交失败: ${message}` });
-      return;
-    }
-    res.json({ ok: true, job, segmentId: sample.id });
+    const [job] = enqueue(db, { projectId: req.params.id, sample: true });
+    res.json({ ok: true, job, segmentId: job.segmentId });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
+    res.status(409).json({ error: (err as Error).message });
   }
 });
 
-app.post('/api/projects/:id/export', async (req, res) => {
+app.post('/api/projects/:id/generate-segments', (req, res) => {
   try {
-    const projectId = req.params.id;
-    const project = getProject(db, projectId);
-    if (!project) {
-      res.status(404).json({ error: 'not found' });
-      return;
-    }
-    const segments = listSegmentsByProject(db, projectId);
-    const jobs = listJobsByProject(db, projectId).filter(
-      (j) => j.kind === 't2v' && j.status === 'succeeded' && j.resultPath,
-    );
-    if (jobs.length === 0) {
-      res.status(400).json({ error: '没有已生成的视频片段可导出' });
-      return;
-    }
-    // 准备打包目录：按分镜顺序命名
-    const exportDir = mkdtempSync(join(tmpdir(), `pivideo-export-${projectId}-`));
-    let copied = 0;
-    for (const job of jobs) {
-      if (!job.resultPath || !existsSync(job.resultPath)) continue;
-      const seg = segments.find((s) => s.id === job.segmentId);
-      const order = seg ? String(seg.order).padStart(3, '0') : 'unknown';
-      const destName = `segment-${order}.mp4`;
-      copyFileSync(job.resultPath, join(exportDir, destName));
-      copied += 1;
-    }
-    if (copied === 0) {
-      rmSync(exportDir, { recursive: true, force: true });
-      res.status(400).json({ error: '片段文件不存在，可能已被清理' });
-      return;
-    }
-    // 生成 ffmpeg 合成脚本（本地执行参考）
-    const listFile = join(exportDir, 'concat-list.txt');
-    const sorted = readdirSync(exportDir)
-      .filter((f) => f.endsWith('.mp4'))
-      .sort();
-    const { writeFileSync } = await import('node:fs');
-    writeFileSync(
-      listFile,
-      sorted.map((f) => `file '${f}'`).join('\n'),
-      'utf-8',
-    );
-    writeFileSync(
-      join(exportDir, 'compose.sh'),
-      `#!/usr/bin/env bash\n# 本地合成脚本：把全部片段拼接为成片（需本机安装 ffmpeg）\ncd "$(dirname \"$0\")"\nffmpeg -y -f concat -safe 0 -i concat-list.txt -c copy final.mp4\necho \"成片已生成: $(pwd)/final.mp4\"\n`,
-      'utf-8',
-    );
-    // 打包 zip
-    const zipName = `pivideo-${project.title.replace(/[^\w\u4e00-\u9fa5-]/g, '_')}-segments.zip`;
-    const zipPath = join(tmpdir(), zipName);
-    await new Promise<void>((resolvePromise, rejectPromise) => {
-      execFile(
-        'zip',
-        ['-r', zipPath, '.'],
-        { cwd: exportDir },
-        (err) => {
-          if (err) rejectPromise(new Error(`zip 打包失败: ${err.message}`));
-          else resolvePromise();
-        },
-      );
-    });
-    rmSync(exportDir, { recursive: true, force: true });
-    // 发送 zip 文件
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`,
-    );
-    const stream = createReadStream(zipPath);
-    stream.on('end', () => rmSync(zipPath, { force: true }));
-    stream.on('error', () => {
-      rmSync(zipPath, { force: true });
-      if (!res.headersSent) res.status(500).json({ error: 'read error' });
-    });
-    stream.pipe(res);
+    const jobs = enqueue(db, { projectId: req.params.id, draft: req.body?.draft === true });
+    res.json({ ok: true, jobs, errors: [] });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
+    res.status(409).json({ error: (err as Error).message });
   }
 });
 
-app.post('/api/projects/:id/generate-segments', async (req, res) => {
+app.post('/api/projects/:id/export', (req, res) => {
+  const project = getProject(db, req.params.id);
+  if (!project) {
+    res.status(404).json({ error: '找不到项目' });
+    return;
+  }
   try {
-    const projectId = req.params.id;
-    const project = getProject(db, projectId);
-    if (!project) {
-      res.status(404).json({ error: 'not found' });
-      return;
-    }
-    const segments = listSegmentsByProject(db, projectId);
-    // 草稿-精修两段式（v1.1）：body 传 draft=true 时整集走 draft 档（低成本跑通叙事），精修走 shotClass 路由
-    const { draft } = req.body ?? {};
-    // prompt_ready + failed（如 429 限流失败，已有 prompt 可直接重提；failed→queued 为合法转换）
-    const ready = segments.filter(
-      (s) => s.status === 'prompt_ready' || (s.status === 'failed' && s.prompt),
-    );
-    if (ready.length === 0) {
-      res.status(400).json({ error: '没有 prompt_ready 状态的分镜可生成' });
-      return;
-    }
-    const concurrency = Number(process.env.GENERATE_CONCURRENCY ?? 3);
-    transitionProjectStatus(db, projectId, 'segment_generating');
-    const jobs: VideoJob[] = [];
-    const errors: Array<{ segmentId: string; error: string }> = [];
-    for (let i = 0; i < ready.length; i += concurrency) {
-      const batch = ready.slice(i, i + concurrency);
-      const results = await Promise.all(
-        batch.map(async (seg) => {
-          transitionSegmentStatus(db, seg.id, 'queued');
-          // 模型路由（v1.1）：按块 shotClass 分流（test 全 H3；prod 对话/表演/VFX→2.5、broll→2.0-mini、draft→2.0-fast）
-          const route = draft === true ? routeShot('draft') : routeShot(seg.shotClass);
-          const provider = getProviderByName(route.provider, route.model);
-          const job = createJob(db, {
-            projectId,
-            segmentId: seg.id,
-            kind: 't2v',
-            provider: route.provider,
-          });
-          try {
-            const prompt = seg.prompt?.visual ?? '';
-            const qualitySuffix = seg.prompt?.globalQualitySuffix ?? '';
-            const fullPrompt = qualitySuffix ? `${prompt} ${qualitySuffix}` : prompt;
-            // 查找角色参考图：优先匹配角色名；无角色分镜回退场景参考图（v1.1.1：场景一致性锚定）
-            const charAssets = listAssetsByProject(db, projectId, 'character');
-            let referenceImagePath: string | undefined;
-            if (seg.characterNames.length > 0) {
-              const matched = charAssets.find((a) =>
-                seg.characterNames.includes(a.name),
-              );
-              referenceImagePath = matched?.referenceImagePath;
-            }
-            if (referenceImagePath === undefined) {
-              const sceneAssets = listAssetsByProject(db, projectId, 'scene');
-              referenceImagePath = sceneAssets[0]?.referenceImagePath;
-            }
-            // 首帧链：上一块尾帧作为首帧参考（优先于角色参考图；开关关闭/断链时回退角色参考图）
-            const firstFramePath = getFirstFrameRef(db, seg);
-            const submitResult = await provider.submit({
-              segmentId: seg.id,
-              prompt: fullPrompt,
-              negative: seg.prompt?.negative,
-              aspectRatio: project.aspectRatio,
-              estimatedSeconds: seg.estimatedSeconds,
-              referenceImagePath: firstFramePath ? undefined : referenceImagePath,
-              firstFramePath,
-            });
-            updateJob(db, job.id, {
-              providerJobId: submitResult.providerJobId,
-              providerModel: route.model,
-              status: 'running',
-            });
-            transitionSegmentStatus(db, seg.id, 'submitted');
-            return job;
-          } catch (err) {
-            // 提交失败（如 429 限流）：回滚该 job/segment，不中断整批（failed 可经 regenerate 恢复）
-            const message = err instanceof Error ? err.message : String(err);
-            updateJob(db, job.id, { status: 'failed', error: message });
-            transitionSegmentStatus(db, seg.id, 'failed');
-            errors.push({ segmentId: seg.id, error: message });
-            return null;
-          }
-        }),
-      );
-      jobs.push(...results.filter((j): j is VideoJob => j !== null));
-    }
-    if (jobs.length === 0) {
-      res.status(502).json({
-        error: `全部分镜提交失败: ${errors[0]?.error ?? 'unknown'}`,
-        errors,
-      });
-      return;
-    }
-    res.json({ ok: true, jobs, errors });
+    exportClips(project, listSegmentsByProject(db, project.id), res);
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
+    if (res.headersSent) res.destroy();
+    else res.status(409).json({ error: (err as Error).message });
   }
 });
 
 app.get('/api/projects/:id/jobs', (req, res) => {
-  const project = getProject(db, req.params.id);
-  if (!project) {
+  if (!db.prepare('SELECT 1 FROM video_projects WHERE id=?').get(req.params.id)) {
     res.status(404).json({ error: 'not found' });
     return;
   }
-  res.json(listJobsByProject(db, req.params.id));
+  const latest = req.query.latest === '1';
+  let jobs = listJobsByProject(db, req.params.id, latest);
+  if (jobs.some(j => j.kind === 'tts' && ['running','queued'].includes(j.status))
+    && expireStaleTts(db, req.params.id)) jobs = listJobsByProject(db, req.params.id, latest);
+  res.json(jobs.map(job => ({ ...job, resultPath: job.resultPath && publicMedia(job.resultPath) })));
 });
 
 app.get('/api/projects/:id/cost', (req, res) => {
-  const project = getProject(db, req.params.id);
-  if (!project) {
+  if (!db.prepare('SELECT 1 FROM video_projects WHERE id=?').get(req.params.id)) {
     res.status(404).json({ error: 'not found' });
     return;
   }
   const summary = getProjectCostSummary(db, req.params.id);
   res.json({
     projectId: summary.projectId,
+    unpriced: summary.unpriced,
     totalCost: summary.totalCost,
     records: summary.records,
     byProvider: Object.fromEntries(summary.byProvider),
@@ -688,6 +469,11 @@ app.post('/api/projects/:id/compose', (req, res) => {
       return;
     }
     const segments = listSegmentsByProject(db, projectId);
+    if (['done','delivering','composing'].includes(project.status)) {
+      res.status(409).json({ error: '项目已合成或正在合成中' });
+      return;
+    }
+    expireStaleTts(db, projectId);
     const allApproved = segments.length > 0 && segments.every((s) => s.status === 'approved');
     if (!allApproved) {
       res.status(400).json({ error: '存在未审核通过的分镜，无法合成' });
@@ -701,7 +487,7 @@ app.post('/api/projects/:id/compose', (req, res) => {
     res.json({ ok: true, job });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: message });
+    res.status(409).json({ error: message });
   }
 });
 
@@ -730,6 +516,10 @@ app.get('/api/pinovel/projects', async (req, res) => {
       typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
     const page = Number(req.query.page ?? 1);
     const pageSize = Number(req.query.pageSize ?? 50);
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 500) {
+      res.status(400).json({ error: '无效的分页参数' });
+      return;
+    }
     const result = await listNovelProjects(page, pageSize, token);
     res.json(result);
   } catch (err) {
@@ -743,6 +533,10 @@ app.get('/api/pinovel/projects/:id/chapters', async (req, res) => {
     const auth = req.headers.authorization;
     const token =
       typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
+    if (!/^\d+$/.test(req.params.id)) {
+      res.status(400).json({ error: '小说项目编号无效' });
+      return;
+    }
     const chapters = await fetchChapters(req.params.id, token);
     res.json(chapters);
   } catch (err) {
@@ -753,26 +547,19 @@ app.get('/api/pinovel/projects/:id/chapters', async (req, res) => {
 
 const port = Number(process.env.PORT ?? 3100);
 
-// 静态文件服务：映射 storage 目录，带路径穿越防护
-app.get('/files/*', (req, res) => {
-  const reqPath = req.path.replace(/^\/files\//, '');
-  const filePath = normalize(join(STORAGE_DIR, reqPath));
-  // 防止路径穿越：确保解析后的路径在 storage 目录内
-  if (!filePath.startsWith(STORAGE_DIR + sep) && filePath !== STORAGE_DIR) {
-    res.status(403).json({ error: 'forbidden' });
+// 仅允许发布媒体。sendFile 支持视频拖动与分段读取。
+app.get<{ 0: string }>('/files/*', (req, res) => {
+  const path = allowedMedia(req.params[0]);
+  if (!path) {
+    res.status(404).end();
     return;
   }
-  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
-    res.status(404).json({ error: 'not found' });
-    return;
-  }
-  const stream = createReadStream(filePath);
-  stream.on('error', () => {
-    res.status(500).json({ error: 'read error' });
-  });
-  stream.pipe(res);
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.sendFile(path, { dotfiles: 'deny' });
 });
 
-app.listen(port, () => {
-  console.log('[pivideo-api] listening on http://localhost:' + port);
+const host = process.env.PIVIDEO_HOST || '127.0.0.1';
+const server = app.listen(port, host, () => {
+  const address = server.address();
+  console.log('[pivideo-api] listening on http://' + host + ':' + (typeof address === 'object' && address?.port || port));
 });

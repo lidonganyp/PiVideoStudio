@@ -1,13 +1,13 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { STORAGE_DIR } from '../storage';
-import { listSegmentsByProject } from '../store';
 import type { Segment } from '../types';
 
 const execFileAsync = promisify(execFile);
+const previousShot = new WeakMap<DatabaseSync, StatementSync>();
 
 /**
  * 首帧链（v1.1）：上一块的尾帧作为下一块的首帧参考，
@@ -46,10 +46,10 @@ export function lastFramePath(segmentId: string): string {
 export async function extractLastFrame(
   videoPath: string,
   segmentId: string,
+  outPath = lastFramePath(segmentId),
 ): Promise<string> {
-  const outPath = lastFramePath(segmentId);
   await execFileAsync('ffmpeg', [
-    '-y',
+    '-nostdin', '-y', '-protocol_whitelist', 'file', '-f', 'mov',
     '-sseof',
     '-0.1',
     '-i',
@@ -57,7 +57,7 @@ export async function extractLastFrame(
     '-frames:v',
     '1',
     outPath,
-  ]);
+  ], { timeout: 30_000 });
   return outPath;
 }
 
@@ -77,12 +77,16 @@ export function getFirstFrameRef(
 ): string | undefined {
   if (!isFirstFrameChainEnabled()) return undefined;
   if (segment.order <= 1) return undefined;
-  const segments = listSegmentsByProject(db, segment.projectId);
-  const prev = segments.find((s) => s.order === segment.order - 1);
-  if (!prev) return undefined;
-  if ((prev.sceneSummary ?? '') !== (segment.sceneSummary ?? '')) {
-    return undefined; // 场景切换断链
+  if (!segment.sceneSummary.trim()) return undefined;
+  let lookup = previousShot.get(db);
+  if (!lookup) {
+    lookup = db.prepare(`SELECT id FROM video_segments
+      WHERE project_id = ? AND seq_order = ? AND scene_summary = ?
+      AND status IN ('succeeded','approved')`);
+    previousShot.set(db, lookup);
   }
+  const prev = lookup.get(segment.projectId, segment.order - 1, segment.sceneSummary) as { id: string } | undefined;
+  if (!prev) return undefined;
   const framePath = lastFramePath(prev.id);
   return existsSync(framePath) ? framePath : undefined;
 }

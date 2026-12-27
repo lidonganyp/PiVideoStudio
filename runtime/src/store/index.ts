@@ -2,6 +2,7 @@ export {
   resolveDbPath,
   openDb,
   migrate,
+  transaction,
 } from './db';
 export {
   createProject,

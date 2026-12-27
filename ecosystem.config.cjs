@@ -41,7 +41,7 @@ module.exports = {
     {
       name: 'pivideo-web',
       script: 'node_modules/vite/bin/vite.js',
-      args: 'preview --port 5173 --host',
+      args: 'preview --port 5173 --host 127.0.0.1',
       cwd: __dirname + '/web',
       env: {
         NODE_ENV: 'production',

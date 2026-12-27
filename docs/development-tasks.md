@@ -50,7 +50,7 @@ PiVideoStudio 是小说转视频生成平台，独立于 PiNovelStudio 开发，
   - `video_segments`：id, project_id, seq_order, source_text, scene_summary, character_names(json), emotion, estimated_seconds, status, current_version
   - `video_segment_versions`：id, segment_id, version, prompt_bundle(json), video_path, audio_path, created_at
   - `video_assets`：id, project_id, kind(character/scene), name, description, reference_image_path
-  - `video_jobs`：id, project_id, segment_id, kind(t2i/i2v/t2v/tts/compose), provider, provider_job_id, status, retry_count, result_path, error, created_at, updated_at
+  - `video_jobs`：id, project_id, segment_id, kind(t2i/i2v/t2v/tts/compose), provider, provider_job_id, provider_model, status, priority, retry_count, lease_until（毫秒时间戳，0 为可领取）, qc_result, result_path, error, created_at, updated_at
 - **实现要点**：数据库文件放 `storage/pivideo.db`（已被 .gitignore 排除）；提供 `migrate()` 函数在服务启动时自动建表；所有写操作带 updated_at 维护
 - **验收标准**：`pnpm dev:api` 启动后 `storage/pivideo.db` 自动创建；重启服务后 POST 创建的项目仍能 GET 到
 - **依赖**：无
@@ -108,7 +108,7 @@ PiVideoStudio 是小说转视频生成平台，独立于 PiNovelStudio 开发，
 - **目标**：实现阶段 5——分镜批量提交生成 + 异步轮询 + 失败重试
 - **涉及模块**：api 新增 `POST /api/projects/:id/generate-segments`、`GET /api/projects/:id/jobs`；worker 中实现轮询循环
 - **实现要点**：
-  - 提交：为每个 prompt_ready 分镜创建 video_jobs 记录并调用 provider.submit，并发上限 3（配置化）
+  - 提交时由 API 在事务中写入 video_jobs，由 worker 领取后调用 provider.submit，每项目与全局并发默认各 4（可配置）
   - 轮询：worker 每 10 秒扫描 submitted 状态任务调用 provider.query；成功后下载视频到 `storage/videos/{segmentId}/v{version}.mp4`，分镜状态 → succeeded
   - 失败：retry_count < 3 自动重新提交，否则标记 failed 并记录 error
   - 分镜状态机流转必须使用 runtime/src/state-machine.ts 中的 SEGMENT_TRANSITIONS 校验

@@ -9,10 +9,10 @@ export const PROJECT_TRANSITIONS: Record<ProjectStatus, ProjectStatus[]> = {
   reference_generating: ['segment_generating', 'failed'],
   segment_generating: ['reviewing', 'composing', 'failed'],
   reviewing: ['segment_generating', 'composing', 'planning'], // 审核不通过回流重生成
-  composing: ['delivering', 'planning', 'failed'],
+  composing: ['reviewing', 'delivering', 'planning', 'failed'],
   delivering: ['done', 'failed'],
   done: [],
-  failed: [],
+  failed: ['planning', 'reviewing'],
 };
 
 export function canTransition(from: ProjectStatus, to: ProjectStatus): boolean {
@@ -26,7 +26,7 @@ export function canSegmentTransition(from: SegmentStatus, to: SegmentStatus): bo
 /** 分镜状态机 */
 export const SEGMENT_TRANSITIONS: Record<SegmentStatus, SegmentStatus[]> = {
   draft: ['prompt_ready'],
-  prompt_ready: ['queued'],
+  prompt_ready: ['draft', 'queued'],
   queued: ['submitted', 'failed'],
   submitted: ['polling', 'succeeded', 'failed'],
   polling: ['succeeded', 'failed'],
